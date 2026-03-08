@@ -601,6 +601,12 @@ export default function App() {
   const [settingsTab, setSettingsTab] = useState<'general' | 'api' | 'engines'>('general');
   const [persistentRules, setPersistentRules] = useState('');
   const [skipRealisticImages, setSkipRealisticImages] = useState(false);
+  const skipRealisticImagesRef = useRef(skipRealisticImages);
+  useEffect(() => {
+    skipRealisticImagesRef.current = skipRealisticImages;
+  }, [skipRealisticImages]);
+  const [showRealisticImagesConfirm, setShowRealisticImagesConfirm] = useState(false);
+  const [isPreparingAnalysis, setIsPreparingAnalysis] = useState(false);
   const [userGeminiKey, setUserGeminiKey] = useState(() => localStorage.getItem('gemini_api_key') || '');
   const [userPollinationsKey, setUserPollinationsKey] = useState(() => localStorage.getItem('pollinations_api_key') || '');
   const [isSavingSettings, setIsSavingSettings] = useState(false);
@@ -1011,7 +1017,11 @@ export default function App() {
           }
         };
 
-        if (defaultEngine?.name === 'Nano Bananas Gemini') {
+        // Com imagens realistas, priorizar Gemini (melhor para fotos de pessoas)
+        if (forceRealistic && geminiEngine) {
+          if (await tryGemini()) return;
+          if (await tryProxy()) return;
+        } else if (defaultEngine?.name === 'Nano Bananas Gemini') {
           if (await tryGemini()) return;
           if (await tryProxy()) return;
         } else {
@@ -1278,107 +1288,26 @@ export default function App() {
   const handleCopyAsSVG = async () => {
     if (!renderedSvg) return;
     try {
-      const figmaSvg = await prepareSvgForFigma(renderedSvg);
-      
-      const copyToClipboard = async (text: string) => {
-        const svgSize = new Blob([text]).size;
-        console.log(`Attempting to copy SVG to clipboard. Size: ${(svgSize / 1024).toFixed(2)} KB`);
-
-        // If SVG is too large, warn and suggest download
-        if (svgSize > 2 * 1024 * 1024) { // 2MB limit for safety
-          console.warn("SVG is very large, clipboard might fail.");
-          setError("O design é muito grande para a área de transferência. Tente usar 'Imagem' ou baixar o arquivo SVG.");
-        }
-
-        // Try modern Clipboard API first
-        if (navigator.clipboard && window.ClipboardItem) {
-          try {
-            const textBlob = new Blob([text], { type: 'text/plain' });
-            
-            // Figma-friendly HTML wrapper
-            const htmlContent = `
-              <html>
-                <head><meta charset='utf-8'></head>
-                <body>
-                  <!--StartFragment-->
-                  ${text}
-                  <!--EndFragment-->
-                </body>
-              </html>
-            `;
-            const htmlBlob = new Blob([htmlContent], { type: 'text/html' });
-            
-            try {
-              const svgBlob = new Blob([text], { type: 'image/svg+xml' });
-              await navigator.clipboard.write([
-                new ClipboardItem({
-                  'text/plain': textBlob,
-                  'text/html': htmlBlob,
-                  'image/svg+xml': svgBlob
-                })
-              ]);
-              return true;
-            } catch (e) {
-              console.warn("Full ClipboardItem failed, trying simpler version:", e);
-              await navigator.clipboard.write([
-                new ClipboardItem({ 
-                  'text/plain': textBlob,
-                  'text/html': htmlBlob
-                })
-              ]);
-              return true;
-            }
-          } catch (e) {
-            console.warn("ClipboardItem API failed:", e);
-          }
-        }
-
-        // Fallback to writeText
-        try {
-          await navigator.clipboard.writeText(text);
-          return true;
-        } catch (e) {
-          console.warn("writeText failed:", e);
-        }
-
-        // Final fallback: execCommand
-        try {
-          const textArea = document.createElement("textarea");
-          textArea.value = text;
-          textArea.style.position = 'fixed';
-          textArea.style.left = '-9999px';
-          textArea.style.top = '0';
-          textArea.style.opacity = '0';
-          document.body.appendChild(textArea);
-          textArea.focus();
-          textArea.select();
-          const successful = document.execCommand('copy');
-          document.body.removeChild(textArea);
-          return successful;
-        } catch (err) {
-          console.error("execCommand fallback failed:", err);
-          return false;
-        }
-      };
-
-      if (await copyToClipboard(figmaSvg)) {
-        setCopySuccess('SVG');
-        setTimeout(() => setCopySuccess(null), 3000);
-      } else {
-        const parser = new DOMParser();
-        const doc = parser.parseFromString(figmaSvg, 'image/svg+xml');
-        doc.querySelectorAll('image').forEach(img => img.remove());
-        const liteSvg = new XMLSerializer().serializeToString(doc);
-        if (await copyToClipboard(liteSvg)) {
-          setCopySuccess('SVG (Sem Imagens)');
-          setTimeout(() => setCopySuccess(null), 3000);
-        } else {
-          throw new Error("All clipboard methods failed");
-        }
-      }
+      // O método que funcionava: writeText com o SVG bruto (código)
+      await navigator.clipboard.writeText(renderedSvg);
+      setCopySuccess('SVG');
+      setTimeout(() => setCopySuccess(null), 3000);
     } catch (err) {
-      console.error('Failed to copy SVG!', err);
-      setError("Falha ao copiar para a área de transferência. Tente baixar o arquivo SVG.");
+      console.error('Failed to copy SVG:', err);
+      setError("Falha ao copiar. Use 'Baixar SVG'.");
+      try {
+        const blob = new Blob([renderedSvg], { type: 'image/svg+xml' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `figma-layout-${Date.now()}.svg`;
+        a.click();
+        URL.revokeObjectURL(url);
+        setCopySuccess('SVG baixado!');
+        setTimeout(() => setCopySuccess(null), 3000);
+      } catch (e) {
+        console.error('Download fallback failed:', e);
+      }
     }
   };
 
@@ -1432,42 +1361,88 @@ export default function App() {
 
   const handleCopyCode = async () => {
     if (!renderedSvg) return;
+    setIsPreparingFigma(true);
     try {
-      await navigator.clipboard.writeText(renderedSvg);
-      setCopySuccess('Código');
+      const figmaSvg = await prepareSvgForFigma(renderedSvg);
+      await navigator.clipboard.writeText(figmaSvg);
+      setCopySuccess('SVG');
       setTimeout(() => setCopySuccess(null), 3000);
     } catch (err) {
-      console.error("Failed to copy code:", err);
-      setError("Falha ao copiar código.");
+      console.error("Failed to copy for Figma:", err);
+      setError("Falha ao copiar. Tente novamente.");
+    } finally {
+      setIsPreparingFigma(false);
     }
   };
 
   const handleDownloadSVG = async () => {
     if (!renderedSvg) return;
-    const figmaSvg = await prepareSvgForFigma(renderedSvg);
-    const blob = new Blob([figmaSvg], { type: 'image/svg+xml' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `figma-layout-${Date.now()}.svg`;
-    a.click();
-    URL.revokeObjectURL(url);
+    setIsPreparingFigma(true);
+    try {
+      const figmaSvg = await prepareSvgForFigma(renderedSvg);
+      const blob = new Blob([figmaSvg], { type: 'image/svg+xml' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `figma-layout-${Date.now()}.svg`;
+      a.click();
+      URL.revokeObjectURL(url);
+      setCopySuccess('SVG baixado! Arraste o arquivo no Figma.');
+      setTimeout(() => setCopySuccess(null), 4000);
+    } catch (err) {
+      setError("Falha ao baixar SVG.");
+    } finally {
+      setIsPreparingFigma(false);
+    }
   };
 
   // --- Auth Integration (Server-side Google + Supabase Sync) ---
   const fetchUser = useCallback(async () => {
     try {
       const res = await apiFetch('/api/auth/me');
+      const ct = res.headers.get('content-type') || '';
+      let userData: any = null;
+      if (ct.includes('application/json')) {
+        try {
+          userData = await res.json();
+        } catch (_) {
+          setUser(null);
+          setProfile(null);
+          setUsage(null);
+          setWallet(null);
+          setUseApiForUsage(false);
+          return;
+        }
+      } else {
+        const text = await res.text();
+        if (text.startsWith('<') || text.startsWith('<!')) {
+          console.error("API retornou HTML em vez de JSON. Se o frontend está em outro domínio, configure VITE_API_URL no .env apontando para o backend (ex: http://localhost:3000).");
+        }
+        setUser(null);
+        setProfile(null);
+        setUsage(null);
+        setWallet(null);
+        setUseApiForUsage(false);
+        return;
+      }
       if (res.ok) {
-        const userData = await res.json();
         setUser(userData);
-        // Usuários Google: profile/usage/wallet vêm do backend
         if (userData.profile) setProfile(userData.profile);
         if (userData.usage) {
           setUsage(userData.usage);
           setUseApiForUsage(true);
         } else setUseApiForUsage(false);
-        if (userData.wallet) setWallet(userData.wallet);
+        if (userData.wallet) {
+          setWallet(userData.wallet);
+        } else if (userData.email) {
+          const walletRes = await apiFetch('/api/wallet');
+          if (walletRes.ok && walletRes.headers.get('content-type')?.includes('application/json')) {
+            try {
+              const walletData = await walletRes.json();
+              setWallet(walletData);
+            } catch (_) {}
+          }
+        }
       } else {
         setUser(null);
         setProfile(null);
@@ -1523,16 +1498,16 @@ export default function App() {
           .from('profiles')
           .select('*')
           .eq('id', user.id)
-          .single();
+          .maybeSingle();
 
-        if (profileError && profileError.code !== 'PGRST116') throw profileError;
+        if (profileError) throw profileError;
         if (profileData) setProfile(profileData);
 
         const { data: usageData, error: usageError } = await supabase
           .from('user_usage')
           .select('*')
           .eq('user_id', user.id)
-          .single();
+          .maybeSingle();
 
         if (!usageError) {
           setUsage(usageData);
@@ -1543,7 +1518,7 @@ export default function App() {
           .from('wallets')
           .select('*')
           .eq('user_id', user.id)
-          .single();
+          .maybeSingle();
 
         if (!walletError) setWallet(walletData);
       } catch (err) {
@@ -1886,18 +1861,28 @@ export default function App() {
     if (!effectiveApiKey) {
       setError("Nenhuma chave de API configurada. Você pode adicionar sua própria chave Gemini nas Configurações para usar o sistema.");
       setIsAnalyzing(false);
+      setIsPreparingAnalysis(false);
       return;
     }
 
     setIsAnalyzing(true);
     setError(null);
 
-    // --- Verificação de tokens (mínimo 500 por design) ---
+    // --- Verificação de saldo e tokens antes de gerar (mín. R$ 7 ≈ taxa R$ 6 + tokens) ---
     if (user && wallet) {
+      const balanceBRL = Number(wallet.balance ?? 0);
       const tokensBal = Math.floor(Number(wallet.tokens_balance ?? 0));
+      if (balanceBRL < 7) {
+        setError("Saldo insuficiente. Recarregue para continuar.");
+        setIsAnalyzing(false);
+        setIsPreparingAnalysis(false);
+        setShowTopUp(true);
+        return;
+      }
       if (tokensBal < 500) {
         setError("Tokens insuficientes. Recarregue para continuar.");
         setIsAnalyzing(false);
+        setIsPreparingAnalysis(false);
         setShowTopUp(true);
         return;
       }
@@ -1972,7 +1957,7 @@ DESIGN PRINCIPLES & HEURISTICS (MANDATORY):
    - ANALYSIS PIPELINE: Execute the steps in order: detect_canvas_bounds → identify_major_layout_regions → detect_components → group_by_proximity → detect_text_hierarchy → detect_images_and_backgrounds → detect_colors_and_styles → apply_autolayout → generate_figma_structure.
    - Apply canvas_rules, layout_rules, component_detection, typography_rules, color_rules, image_rules, effects_rules, autolayout_rules, responsive_rules, and figma_output_rules as specified above.
 
-${skipRealisticImages ? `IMAGE POLICY (STRICT - NO REALISTIC IMAGES):
+${skipRealisticImagesRef.current ? `IMAGE POLICY (STRICT - NO REALISTIC IMAGES):
 - DO NOT generate or request realistic images, photos of people, objects, places, or landscapes.
 - USE simple geometric placeholders, abstract patterns, or solid color blocks for all image areas.
 - The 'type' in the image-proxy URL MUST be 'mockup' or 'illustration' (never 'realistic').
@@ -1985,6 +1970,7 @@ REPLICATION & CORRECTION POLICY:
 - REPLICATE the provided design as closely as possible.
 - CORRECT any design flaws that violate the heuristics and principles above (e.g., poor contrast, inconsistent spacing, unclear buttons).
 - TYPOGRAPHY: Identify font family, size, weight, and spacing. Replicate them precisely to maintain perfect hierarchy. If the original design has poor hierarchy, adjust it slightly to follow best practices while staying true to the brand.
+- NO BLUR/EMBAÇADO: DO NOT add feGaussianBlur, backdrop-filter, frosted glass, or any blur effect to components unless the reference image EXPLICITLY shows that effect. Only replicate blur when it is clearly visible in the source.
 
 ICON POLICY:
 - DO NOT RECREATE ICONS from scratch using basic paths if they look like standard library icons.
@@ -1992,12 +1978,7 @@ ICON POLICY:
 - USE Ant Design Icons (antd) as the default library.
 - USE Google Search to find the exact SVG paths for the identified icons if you don't have them in your knowledge base.
 - If the design requires a very different style, search for a compatible icon library online and use its paths.
-- Ensure icons are clean, professional, and consistent with the design's aesthetic.
-
-IMAGE POLICY:
-- MANDATORY: You must ensure every image area is filled with a photorealistic image.
-- Even if the original UI uses abstract graphics or placeholders, you should prefer generating high-quality realistic photos (people, objects, nature, architecture) to make the design feel premium and complete.
-- Never leave empty spaces or generic placeholders.`;
+- Ensure icons are clean, professional, and consistent with the design's aesthetic.`;
       let tools: any[] = [{ googleSearch: {} }];
 
       const userRules = persistentRules ? `\n\nADDITIONAL USER-DEFINED RULES (STRICTLY FOLLOW):\n${persistentRules}` : "";
@@ -2024,13 +2005,13 @@ IMAGE POLICY:
               4. For each screen, maintain high fidelity: colors, rounded corners, icons (using Ant Design Icons as default), and text.
               5. Use <g> tags within each screen to group elements (Header, Hero, etc.).
               6. ICONS: Do not recreate icons manually. Identify the icon, search for its Ant Design equivalent (or another compatible library if the style differs significantly), and use the official SVG path.
-              7. ${skipRealisticImages ? 'IMAGE POLICY (NO REALISTIC IMAGES): Every image area MUST contain a simple abstract placeholder or mockup graphic. DO NOT use realistic photos.' : 'MANDATORY REALISTIC IMAGES & BACKGROUNDS: Every image area, including BACKGROUNDS, MUST contain a photorealistic image.'}
+              7. ${skipRealisticImagesRef.current ? 'IMAGE POLICY (NO REALISTIC IMAGES): Every image area MUST contain a simple abstract placeholder or mockup graphic. DO NOT use realistic photos.' : 'MANDATORY REALISTIC IMAGES & BACKGROUNDS: Every image area, including BACKGROUNDS, MUST contain a photorealistic image.'}
                  - Identify background images even if they have gradients, transparency, or filters (blur, darkening, color overlays) on top.
-                 - REPLICATE EFFECTS: Use SVG <defs> for gradients and filters. Use overlapping <rect> tags with opacity for color overlays.
-                 - If the exact background cannot be identified, generate an EQUIVALENT ${skipRealisticImages ? 'abstract' : 'realistic'} image that maintains the same visual intent.
+                 - REPLICATE EFFECTS: Use SVG <defs> for gradients and filters. Use overlapping <rect> tags with opacity for color overlays. DO NOT add feGaussianBlur, backdrop-filter, or frosted/glass effects unless they EXPLICITLY exist in the reference image.
+                 - If the exact background cannot be identified, generate an EQUIVALENT ${skipRealisticImagesRef.current ? 'abstract' : 'realistic'} image that maintains the same visual intent.
                  - The 'id' of the <image> MUST be a detailed English prompt.
-                 - The 'href' MUST be: '/api/image-proxy?prompt=[detailed_prompt_from_id]&width=[width]&height=[height]&type=[CHOOSE: ${skipRealisticImages ? 'illustration, or mockup' : 'realistic, illustration, or mockup'}]${keyParam}'.
-                  - EXTREMELY IMPORTANT: ${skipRealisticImages ? "Choose 'illustration' for icons or drawings. Choose 'mockup' for UI elements. NEVER choose 'realistic'." : "Choose 'realistic' for photos of people, objects, or landscapes. Choose 'illustration' for icons or drawings. Choose 'mockup' for UI elements."}
+                 - The 'href' MUST be: '/api/image-proxy?prompt=[detailed_prompt_from_id]&width=[width]&height=[height]&type=[CHOOSE: ${skipRealisticImagesRef.current ? 'illustration, or mockup' : 'realistic, illustration, or mockup'}]${keyParam}'.
+                  - EXTREMELY IMPORTANT: ${skipRealisticImagesRef.current ? "Choose 'illustration' for icons or drawings. Choose 'mockup' for UI elements. NEVER choose 'realistic'." : "MANDATORY for people: ANY image with people, faces, portraits, human figures, or photographs of persons MUST use type='realistic'. Also use 'realistic' for objects, landscapes, and backgrounds. Use 'illustration' only for icons/drawings. Use 'mockup' only for UI elements."}
               7. Use 'Inter' as the primary font-family.
               
               CRITICAL:
@@ -2058,13 +2039,13 @@ IMAGE POLICY:
                 3. FIGMA COMPATIBILITY: Use descriptive 'id' attributes. Figma uses these as layer names.
                 4. STYLING: Include all hex colors, border-radii (rx/ry), shadows (using filters if possible, or simple rects), and precise positioning.
                 5. ICONS: DO NOT RECREATE ICONS manually. Identify the style and type of each icon. Use Ant Design Icons as the default library. If the style is significantly different, use Google Search to find a compatible library and use its SVG paths. Ensure consistency across all icons.
-                6. ${skipRealisticImages ? 'IMAGE POLICY (NO REALISTIC IMAGES): Every image area MUST contain a simple abstract placeholder or mockup graphic. DO NOT use realistic photos.' : 'MANDATORY REALISTIC IMAGES & BACKGROUNDS: Every image area, including BACKGROUNDS, MUST contain a photorealistic image.'}
+                6. ${skipRealisticImagesRef.current ? 'IMAGE POLICY (NO REALISTIC IMAGES): Every image area MUST contain a simple abstract placeholder or mockup graphic. DO NOT use realistic photos.' : 'MANDATORY REALISTIC IMAGES & BACKGROUNDS: Every image area, including BACKGROUNDS, MUST contain a photorealistic image.'}
                    - Identify background images even if they have gradients, transparency, or filters (blur, darkening, color overlays) on top.
-                   - REPLICATE EFFECTS: Use SVG <defs> for gradients and filters. Use overlapping <rect> tags with opacity for color overlays.
-                   - If the exact background cannot be identified, generate an EQUIVALENT ${skipRealisticImages ? 'abstract' : 'realistic'} image that maintains the same visual intent.
+                   - REPLICATE EFFECTS: Use SVG <defs> for gradients and filters. Use overlapping <rect> tags with opacity for color overlays. DO NOT add feGaussianBlur, backdrop-filter, or frosted/glass effects unless they EXPLICITLY exist in the reference image.
+                   - If the exact background cannot be identified, generate an EQUIVALENT ${skipRealisticImagesRef.current ? 'abstract' : 'realistic'} image that maintains the same visual intent.
                    - The 'id' of the <image> MUST be a detailed English prompt.
-                   - The 'href' MUST be: '/api/image-proxy?prompt=[detailed_prompt_from_id]&width=[width]&height=[height]&type=[CHOOSE: ${skipRealisticImages ? 'illustration, or mockup' : 'realistic, illustration, or mockup'}]${keyParam}'.
-                   - EXTREMELY IMPORTANT: ${skipRealisticImages ? "Choose 'illustration' for icons or drawings. Choose 'mockup' for UI elements. NEVER choose 'realistic'." : "Choose 'realistic' for photos of people, objects, or landscapes. Choose 'illustration' for icons or drawings. Choose 'mockup' for UI elements."}
+                   - The 'href' MUST be: '/api/image-proxy?prompt=[detailed_prompt_from_id]&width=[width]&height=[height]&type=[CHOOSE: ${skipRealisticImagesRef.current ? 'illustration, or mockup' : 'realistic, illustration, or mockup'}]${keyParam}'.
+                   - EXTREMELY IMPORTANT: ${skipRealisticImagesRef.current ? "Choose 'illustration' for icons or drawings. Choose 'mockup' for UI elements. NEVER choose 'realistic'." : "MANDATORY for people: ANY image with people, faces, portraits, human figures, or photographs of persons MUST use type='realistic'. Also use 'realistic' for objects, landscapes, and backgrounds. Use 'illustration' only for icons/drawings. Use 'mockup' only for UI elements."}
                 7. TYPOGRAPHY: Use 'Inter' or 'sans-serif'. Specify font-size, font-weight, and text-anchor. Ensure text is wrapped in <text> tags.
                 8. DIMENSIONS: The <svg> viewBox must match the aspect ratio of the input image.
                 
@@ -2147,6 +2128,37 @@ IMAGE POLICY:
       
     setSvgResult(svg);
     setLastDesignTokens({ input: inputTokens, output: outputTokens });
+
+      // Débito de tokens ao concluir análise (usuário logado)
+      if (user) {
+        const debitRes = await apiFetch('/api/usage/debit', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            input_tokens: inputTokens,
+            output_tokens: outputTokens,
+            cost_brl: costBrl,
+            idempotency_key: crypto.randomUUID()
+          })
+        });
+        if (!debitRes.ok) {
+          const data = await debitRes.json().catch(() => ({}));
+          const msg = data?.error || (debitRes.status === 404 ? 'Endpoint de débito não encontrado. Reinicie o servidor.' : 'Falha ao debitar tokens');
+          throw new Error(msg);
+        }
+        const debitData = await debitRes.json().catch(() => ({}));
+        if (debitData.balance !== undefined || debitData.tokens_balance !== undefined) {
+          setWallet((prev) => prev ? {
+            ...prev,
+            balance: debitData.balance ?? prev.balance,
+            tokens_balance: debitData.tokens_balance ?? prev.tokens_balance,
+            tokens_used: debitData.tokens_charged != null
+              ? Math.floor(Number(prev.tokens_used ?? 0)) + debitData.tokens_charged
+              : prev.tokens_used
+          } : prev);
+        }
+        fetchUser();
+      }
       
       // Auto-save to library and update usage if user is logged in
       if (user) {
@@ -2194,14 +2206,15 @@ IMAGE POLICY:
         }
       }
       
-      // Process images (realistic when skipRealisticImages is false)
-      await processSvgImages(svg, !skipRealisticImages);
+      // Process images (realistic when skipRealisticImages is false - use ref for latest value)
+      await processSvgImages(svg, !skipRealisticImagesRef.current);
       setCurrentStep(2);
     } catch (error: any) {
       console.error("Analysis failed:", error);
       setError(error.message || "Ocorreu um erro inesperado durante a análise.");
     } finally {
       setIsAnalyzing(false);
+      setIsPreparingAnalysis(false);
     }
   };
 
@@ -2453,7 +2466,16 @@ IMAGE POLICY:
                 <span className="text-sm font-medium text-zinc-300">{user.name || user.email}</span>
               </div>
               <button
-                onClick={() => setIsSidebarOpen(true)}
+                onClick={async () => {
+                  setIsSidebarOpen(true);
+                  if (user) {
+                    await fetchUser();
+                    try {
+                      const wRes = await apiFetch('/api/wallet');
+                      if (wRes.ok) setWallet(await wRes.json());
+                    } catch (_) {}
+                  }
+                }}
                 className="p-2 rounded-full bg-white/5 border border-white/10 text-zinc-400 hover:text-white transition-all"
                 title="Menu"
               >
@@ -2525,18 +2547,18 @@ IMAGE POLICY:
                   <span className="font-medium">{hasGeminiKey ? 'Configurações' : 'Configurar API'}</span>
                   {aiFailures.length > 0 && <span className="w-2 h-2 bg-red-500 rounded-full ml-auto" />}
                 </button>
-                {wallet && (
+                {user && (
                   <>
                     <div className="flex items-center gap-3 px-4 py-3 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-400">
                       <LucideIcons.Wallet className="w-5 h-5 shrink-0" />
                       <span className="font-medium">
-                        Saldo: {new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(Number(wallet.balance ?? 0))}
+                        Saldo: {new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(Number(wallet?.balance ?? 0))}
                       </span>
                     </div>
                     <div className="flex items-center gap-3 px-4 py-3 rounded-xl bg-blue-500/10 border border-blue-500/20 text-blue-400">
                       <Activity className="w-5 h-5 shrink-0" />
                       <span className="font-medium">
-                        Uso: {Math.floor(Number(wallet.tokens_used ?? 0))} de {Math.floor(Number(wallet.tokens_balance ?? 0)) + Math.floor(Number(wallet.tokens_used ?? 0))}
+                        Uso: {Math.floor(Number(wallet?.tokens_used ?? 0))} de {Math.floor(Number(wallet?.tokens_balance ?? 0)) + Math.floor(Number(wallet?.tokens_used ?? 0))}
                       </span>
                     </div>
                   </>
@@ -2598,7 +2620,7 @@ IMAGE POLICY:
         )}
 
         {/* Wizard Content */}
-        <div className="flex-1 flex flex-col min-h-0">
+        <div className={`flex-1 flex flex-col min-h-0 ${(currentStep === 1 || currentStep === 2) && !sharedLayout && !isAnalyzing ? 'pb-32' : ''}`}>
           <div className="flex-1 flex flex-col min-h-0">
             <AnimatePresence mode="wait">
               {currentStep === 0 && (
@@ -2620,8 +2642,8 @@ IMAGE POLICY:
                       <Upload className="w-10 h-10 text-zinc-400 group-hover:text-blue-400" />
                     </div>
                     <div className="text-center">
-                      <h3 className="text-2xl font-bold mb-2">Drop or Paste your UI screenshot here</h3>
-                      <p className="text-zinc-500">PNG, JPG or WebP up to 10MB</p>
+                      <h3 className="text-2xl font-bold mb-2">Arraste ou cole sua captura de tela aqui</h3>
+                      <p className="text-zinc-500">PNG, JPG ou WebP até 10MB</p>
                     </div>
                   </div>
 
@@ -2630,7 +2652,7 @@ IMAGE POLICY:
                       <div className="w-full border-t border-white/5"></div>
                     </div>
                     <div className="hidden relative flex justify-center text-xs uppercase">
-                      <span className="bg-[#050505] px-4 text-zinc-500 font-bold tracking-widest">OR ANALYZE VIDEO</span>
+                      <span className="bg-[#050505] px-4 text-zinc-500 font-bold tracking-widest">OU ANALISAR VÍDEO</span>
                     </div>
                   </div>
 
@@ -2646,7 +2668,7 @@ IMAGE POLICY:
                           type="text"
                           value={videoUrl}
                           onChange={(e) => setVideoUrl(e.target.value)}
-                          placeholder="Paste video link (YouTube, Vimeo, Direct MP4...)"
+                          placeholder="Cole o link do vídeo (YouTube, Vimeo, MP4 direto...)"
                           className="w-full pl-12 pr-4 py-4 bg-black/40 border border-white/10 rounded-xl focus:outline-none focus:border-blue-500 transition-all"
                         />
                       </div>
@@ -2657,11 +2679,11 @@ IMAGE POLICY:
                         disabled={!videoUrl}
                         className="px-8 py-4 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 disabled:cursor-not-allowed rounded-xl font-bold transition-all active:scale-95"
                       >
-                        Analyze Video
+                        Analisar vídeo
                       </button>
                     </div>
                     <p className="text-[10px] text-zinc-500 italic">
-                      Note: The AI will watch the video to identify all screens and states.
+                      Nota: A IA irá assistir ao vídeo para identificar todas as telas e estados.
                     </p>
                   </div>
                 </motion.div>
@@ -2693,7 +2715,7 @@ IMAGE POLICY:
                       <div className="flex flex-col items-center gap-4 text-zinc-500">
                         <Video className="w-12 h-12 opacity-20" />
                         <div className="text-center">
-                          <p className="font-bold">Video Analysis Mode</p>
+                          <p className="font-bold">Modo análise de vídeo</p>
                           <p className="text-xs max-w-[200px]">{videoUrl}</p>
                         </div>
                       </div>
@@ -2702,36 +2724,21 @@ IMAGE POLICY:
                       <div className="absolute inset-0 bg-black/60 backdrop-blur-sm flex flex-col items-center justify-center gap-6">
                         <div className="w-16 h-16 border-4 border-blue-500 border-t-transparent rounded-full animate-spin" />
                         <div className="text-center space-y-2">
-                          <h3 className="text-2xl font-bold">Analyzing {videoUrl ? 'Video' : 'Structure'}...</h3>
-                          <p className="text-zinc-400">Gemini is identifying components and hierarchy</p>
+                          <h3 className="text-2xl font-bold">Analisando {videoUrl ? 'vídeo' : 'estrutura'}...</h3>
+                          <p className="text-zinc-400">O Gemini está identificando componentes e hierarquia</p>
                         </div>
                       </div>
                     )}
                   </div>
                   
-                  {!isAnalyzing && (
+                  {!isAnalyzing && error && (
                     <div className="space-y-6">
-                      {error && (
-                        <div className="p-4 rounded-xl bg-red-500/10 border border-red-500/20 flex items-center gap-3 text-red-400">
-                          <AlertCircle className="w-5 h-5" />
-                          <p className="text-sm font-medium">{error}</p>
-                        </div>
-                      )}
-                      <div className="flex items-center justify-between p-8 rounded-3xl bg-white/5 border border-white/10">
-                      <div className="space-y-1">
-                        <h4 className="text-lg font-semibold">Ready for reconstruction</h4>
-                        <p className="text-zinc-400">Internal design rules will be applied automatically.</p>
+                      <div className="p-4 rounded-xl bg-red-500/10 border border-red-500/20 flex items-center gap-3 text-red-400">
+                        <AlertCircle className="w-5 h-5" />
+                        <p className="text-sm font-medium">{error}</p>
                       </div>
-                      <button 
-                        onClick={runAnalysis}
-                        className="px-8 py-4 bg-blue-600 hover:bg-blue-500 rounded-xl font-bold flex items-center gap-3 transition-all active:scale-95 shadow-lg shadow-blue-600/20"
-                      >
-                        Start AI Analysis
-                        <ArrowRight className="w-5 h-5" />
-                      </button>
                     </div>
-                  </div>
-                )}
+                  )}
                 </motion.div>
               )}
 
@@ -2746,10 +2753,10 @@ IMAGE POLICY:
                   <div className="bg-zinc-900 rounded-3xl border border-white/10 p-8 relative">
                     <div className="absolute top-4 left-4 flex items-center gap-4 z-50">
                       <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-black/40 backdrop-blur border border-white/10 text-[10px] uppercase tracking-widest font-bold text-zinc-400">
-                        <Eye className="w-3 h-3" /> Preview Canvas
+                        <Eye className="w-3 h-3" /> Área de visualização
                       </div>
                       <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-blue-500/20 backdrop-blur border border-blue-500/30 text-[10px] uppercase tracking-widest font-bold text-blue-400">
-                        <Zap className="w-3 h-3" /> High Fidelity Mode
+                        <Zap className="w-3 h-3" /> Modo alta fidelidade
                       </div>
                     </div>
                     <div 
@@ -2834,7 +2841,7 @@ IMAGE POLICY:
                     </div>
                   )}
                   
-                  <div className="flex items-center justify-between p-8 rounded-3xl bg-white/5 border border-white/10">
+                  <div className="p-8 rounded-3xl bg-white/5 border border-white/10">
                     <div className="space-y-4">
                       <div className="space-y-1">
                         <h4 className="text-lg font-semibold">Avalie o resultado</h4>
@@ -2882,66 +2889,6 @@ IMAGE POLICY:
                         </div>
                       </div>
                     </div>
-                      <div className="flex items-center gap-4">
-                        <button 
-                          onClick={() => setCurrentStep(1)}
-                          className="px-8 py-4 bg-zinc-800 hover:bg-zinc-700 rounded-xl font-bold transition-all"
-                        >
-                          Voltar
-                        </button>
-                        
-                        <div className="flex items-center gap-2">
-                          <button 
-                            onClick={handleCopyAsSVG}
-                            disabled={isPreparingFigma}
-                            className="px-6 py-4 bg-blue-600 hover:bg-blue-500 rounded-xl font-bold flex items-center gap-2 transition-all disabled:opacity-50"
-                            title="Copiar como Vetor (Editável no Figma)"
-                          >
-                            {isPreparingFigma ? (
-                              <div className="w-5 h-5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
-                            ) : (
-                              <Figma className="w-5 h-5" />
-                            )}
-                            Vetor
-                          </button>
-
-                          <button 
-                            onClick={handleCopyAsPNG}
-                            disabled={isPreparingFigma}
-                            className="px-6 py-4 bg-zinc-800 hover:bg-zinc-700 rounded-xl font-bold flex items-center gap-2 transition-all border border-white/10 disabled:opacity-50"
-                            title="Copiar como Imagem (PNG)"
-                          >
-                            <LucideIcons.Image className="w-5 h-5" />
-                            Imagem
-                          </button>
-
-                          <button 
-                            onClick={handleCopyCode}
-                            disabled={isPreparingFigma}
-                            className="px-4 py-4 bg-zinc-800 hover:bg-zinc-700 rounded-xl font-bold flex items-center gap-2 transition-all border border-white/10 disabled:opacity-50"
-                            title="Copiar Código SVG"
-                          >
-                            <LucideIcons.Code className="w-5 h-5" />
-                          </button>
-                          
-                          <button 
-                            onClick={handleDownloadSVG}
-                            disabled={isPreparingFigma}
-                            className="px-4 py-4 bg-zinc-800 hover:bg-zinc-700 rounded-xl font-bold flex items-center gap-2 transition-all border border-white/10 disabled:opacity-50"
-                            title="Baixar SVG"
-                          >
-                            <Download className="w-5 h-5" />
-                          </button>
-                        </div>
-
-                        <button 
-                          onClick={() => setCurrentStep(3)}
-                          className="px-8 py-4 bg-emerald-600 hover:bg-emerald-500 rounded-xl font-bold flex items-center gap-3 transition-all"
-                        >
-                          Finalizar
-                          <ChevronRight className="w-5 h-5" />
-                        </button>
-                      </div>
                   </div>
                 </motion.div>
               )}
@@ -2960,9 +2907,6 @@ IMAGE POLICY:
                     </div>
                     <h2 className="text-3xl font-bold">Design Finalizado!</h2>
                     <p className="text-zinc-400 max-w-md mx-auto">Seu layout foi exportado com sucesso. Você pode encontrá-lo no Figma ou na sua pasta de downloads.</p>
-                  </div>
-
-                  <div className="flex justify-center">
                     <button 
                       onClick={() => {
                         setCurrentStep(0);
@@ -2973,9 +2917,10 @@ IMAGE POLICY:
                         setImageMap({});
                         setImageLoadingStatus({});
                       }}
-                      className="px-12 py-4 bg-blue-600 hover:bg-blue-500 rounded-xl font-bold transition-all shadow-lg shadow-blue-600/20"
+                      className="mt-8 px-12 py-4 bg-blue-600 hover:bg-blue-500 rounded-xl font-bold flex items-center gap-2 transition-all shadow-lg shadow-blue-600/20 mx-auto"
                     >
-                      Criar Novo Design
+                      <ArrowRight className="w-5 h-5 rotate-180" />
+                      Ir para início
                     </button>
                   </div>
                 </motion.div>
@@ -2983,6 +2928,90 @@ IMAGE POLICY:
             </AnimatePresence>
           </div>
         </div>
+
+        {/* Barra flutuante fixa - oculta durante conversão do design */}
+        {!sharedLayout && !isAnalyzing && (currentStep === 1 || currentStep === 2) && (
+          <div className="fixed bottom-[64px] left-0 right-0 z-50 flex justify-center px-6 pointer-events-none">
+            <div className="pointer-events-auto max-w-[1580px] w-full mx-auto flex items-center justify-between p-5 rounded-2xl bg-black/80 backdrop-blur-xl border border-white/10 shadow-2xl">
+              {currentStep === 1 && !isAnalyzing && (
+                <>
+                  <div className="space-y-0.5">
+                    <h4 className="text-lg font-semibold">Pronto para reconstrução</h4>
+                    <p className="text-zinc-400 text-sm">As regras de design serão aplicadas automaticamente.</p>
+                  </div>
+                  <div className="flex items-center gap-6">
+                    {image && (
+                      <div className="flex items-center gap-3 px-4 py-2 rounded-xl bg-white/5 border border-white/10" title="Ao ativar, as imagens reais identificadas no design serão geradas obrigatoriamente">
+                        <span className="text-sm font-medium text-zinc-300">Imagens realistas</span>
+                        <button
+                          onClick={() => {
+                            if (skipRealisticImages) {
+                              setShowRealisticImagesConfirm(true);
+                            } else {
+                              setSkipRealisticImages(true);
+                            }
+                          }}
+                          className={`w-12 h-6 rounded-full transition-all relative ${skipRealisticImages ? 'bg-zinc-700' : 'bg-blue-600'}`}
+                        >
+                          <div className={`absolute top-1 w-4 h-4 rounded-full bg-white transition-all ${skipRealisticImages ? 'left-1' : 'left-7'}`} />
+                        </button>
+                        <span className={`text-xs font-medium ${skipRealisticImages ? 'text-zinc-500' : 'text-blue-400'}`}>
+                          {skipRealisticImages ? 'Desativado' : 'Ativado'}
+                        </span>
+                      </div>
+                    )}
+                    <button 
+                      onClick={() => {
+                        if (isPreparingAnalysis || isAnalyzing) return;
+                        setIsPreparingAnalysis(true);
+                        setTimeout(() => runAnalysis(), 50);
+                      }}
+                      disabled={isPreparingAnalysis || isAnalyzing}
+                      className="px-8 py-4 bg-blue-600 hover:bg-blue-500 rounded-xl font-bold flex items-center gap-3 transition-all active:scale-95 shadow-lg shadow-blue-600/20 disabled:opacity-70 disabled:cursor-not-allowed"
+                    >
+                      {isPreparingAnalysis || isAnalyzing ? (
+                        <>
+                          <div className="w-5 h-5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                          {isPreparingAnalysis ? 'Preparando...' : 'Analisando...'}
+                        </>
+                      ) : (
+                        <>
+                          Iniciar Análise IA
+                          <ArrowRight className="w-5 h-5" />
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </>
+              )}
+              {currentStep === 2 && svgResult && (
+                <>
+                  <button 
+                    onClick={() => setCurrentStep(1)}
+                    className="px-8 py-4 bg-zinc-800 hover:bg-zinc-700 rounded-xl font-bold transition-all"
+                  >
+                    Voltar
+                  </button>
+                  <button 
+                    onClick={handleCopyAsSVG}
+                    className="px-6 py-4 bg-blue-600 hover:bg-blue-500 rounded-xl font-bold flex items-center gap-2 transition-all"
+                    title="Copiar código SVG para colar no Figma (Ctrl+V)"
+                  >
+                    <Figma className="w-5 h-5" />
+                    Exportar para Figma
+                  </button>
+                  <button 
+                    onClick={() => setCurrentStep(3)}
+                    className="px-8 py-4 bg-emerald-600 hover:bg-emerald-500 rounded-xl font-bold flex items-center gap-3 transition-all"
+                  >
+                    Finalizar
+                    <ChevronRight className="w-5 h-5" />
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        )}
       </main>
 
       {/* Footer */}
@@ -2990,18 +3019,51 @@ IMAGE POLICY:
         <div className="w-full px-6 flex flex-col md:flex-row items-center justify-between gap-4">
           <div className="flex items-center gap-2 text-zinc-500">
             <Zap className="w-4 h-4" />
-            <span className="text-sm">Powered by Google Gemini 3.1 Pro</span>
+            <span className="text-sm">Desenvolvido com Google Gemini 3.1 Pro</span>
           </div>
           <div className="flex gap-8 text-sm text-zinc-500">
-            <a href="#" className="hover:text-white transition-colors">Documentation</a>
-            <a href="#" className="hover:text-white transition-colors">Figma Plugin</a>
-            <a href="#" className="hover:text-white transition-colors">Privacy</a>
+            <a href="#" className="hover:text-white transition-colors">Documentação</a>
+            <a href="#" className="hover:text-white transition-colors">Plugin Figma</a>
+            <a href="#" className="hover:text-white transition-colors">Privacidade</a>
           </div>
           <div className="text-sm text-zinc-600">
-            © 2026 Vision2Figma AI. All rights reserved.
+            © 2026 Vision2Figma AI. Todos os direitos reservados.
           </div>
         </div>
       </footer>
+
+      {/* Snack: confirmação ao ativar imagens realistas */}
+      <AnimatePresence>
+        {showRealisticImagesConfirm && (
+          <motion.div
+            initial={{ opacity: 0, y: 20, scale: 0.95 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 10, scale: 0.95 }}
+            className="fixed bottom-24 left-1/2 -translate-x-1/2 z-[110] px-6 py-4 rounded-2xl bg-zinc-800/95 backdrop-blur-xl border border-amber-500/30 shadow-2xl max-w-md"
+          >
+            <p className="text-sm text-zinc-200 mb-4">
+              Imagens realistas gastam mais tokens. Ative essa opção apenas se o uso for indispensável.
+            </p>
+            <div className="flex gap-3 justify-end">
+              <button
+                onClick={() => setShowRealisticImagesConfirm(false)}
+                className="px-4 py-2 rounded-xl bg-zinc-700 hover:bg-zinc-600 text-zinc-300 font-medium transition-all"
+              >
+                Cancelar
+              </button>
+              <button
+                onClick={() => {
+                  setSkipRealisticImages(false);
+                  setShowRealisticImagesConfirm(false);
+                }}
+                className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-medium transition-all"
+              >
+                Confirmar
+              </button>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Toast Feedback */}
       <AnimatePresence>
@@ -3180,9 +3242,10 @@ IMAGE POLICY:
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
                   {library.map((item) => (
                     <div key={item.id} className="p-6 rounded-2xl bg-white/5 border border-white/10 space-y-4 group">
-                      <div className="aspect-video rounded-xl bg-black/40 overflow-hidden relative">
+                      <div className="aspect-video rounded-xl bg-white overflow-hidden relative flex items-center justify-center">
                         <div 
-                          className="w-full h-full scale-[0.2] origin-top-left p-4"
+                          className="origin-center"
+                          style={{ width: 1440, height: 900, transform: 'scale(0.28)' }}
                           dangerouslySetInnerHTML={{ __html: item.structure_json }}
                         />
                         <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center gap-3">
@@ -3228,20 +3291,18 @@ IMAGE POLICY:
                         <div className="flex items-center gap-2">
                           <button 
                             onClick={async () => {
-                              const figmaSvg = await prepareSvgForFigma(item.structure_json);
-                              await navigator.clipboard.writeText(figmaSvg);
-                              setCopySuccess('SVG');
-                              setTimeout(() => setCopySuccess(null), 3000);
+                              try {
+                                await navigator.clipboard.writeText(item.structure_json);
+                                setCopySuccess('SVG');
+                                setTimeout(() => setCopySuccess(null), 3000);
+                              } catch (err) {
+                                setError("Falha ao copiar. Tente novamente.");
+                              }
                             }}
-                            disabled={isPreparingFigma}
-                            className="p-2 rounded-lg border border-white/10 text-zinc-400 hover:text-blue-400 hover:bg-blue-500/10 transition-all disabled:opacity-50"
-                            title="Copiar para Figma"
+                            className="p-2 rounded-lg border border-white/10 text-zinc-400 hover:text-blue-400 hover:bg-blue-500/10 transition-all"
+                            title="Exportar para Figma (Ctrl+V)"
                           >
-                            {isPreparingFigma ? (
-                              <div className="w-4 h-4 border-2 border-blue-400/30 border-t-blue-400 rounded-full animate-spin" />
-                            ) : (
-                              <Figma className="w-4 h-4" />
-                            )}
+                            <Figma className="w-4 h-4" />
                           </button>
                           <button 
                             onClick={() => shareLayout(item.id)}
@@ -3545,28 +3606,6 @@ IMAGE POLICY:
                       />
                     </div>
 
-                    <div className="p-6 rounded-2xl bg-white/5 border border-white/10 space-y-4">
-                      <div className="flex items-center justify-between">
-                        <div className="space-y-1">
-                          <h4 className="text-sm font-bold">Estilo de Imagem</h4>
-                          <p className="text-xs text-zinc-500">Desative a geração de imagens realistas (pessoas, objetos, lugares)</p>
-                        </div>
-                        <button 
-                          onClick={() => setSkipRealisticImages(!skipRealisticImages)}
-                          className={`w-12 h-6 rounded-full transition-all relative ${skipRealisticImages ? 'bg-purple-600' : 'bg-zinc-800'}`}
-                        >
-                          <div className={`absolute top-1 w-4 h-4 rounded-full bg-white transition-all ${skipRealisticImages ? 'left-7' : 'left-1'}`} />
-                        </button>
-                      </div>
-                      {skipRealisticImages && (
-                        <div className="p-3 rounded-lg bg-purple-500/10 border border-purple-500/20 flex items-start gap-3">
-                          <LucideIcons.ShieldCheck className="w-4 h-4 text-purple-400 mt-0.5" />
-                          <p className="text-[10px] text-purple-300">
-                            A IA usará apenas placeholders abstratos e mockups.
-                          </p>
-                        </div>
-                      )}
-                    </div>
                   </motion.div>
                 )}
 
