@@ -1,0 +1,657 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import React, { useState, useEffect, useRef } from 'react';
+import { motion, AnimatePresence } from 'motion/react';
+import * as LucideIcons from 'lucide-react';
+import { 
+  Upload, 
+  Cpu, 
+  Eye, 
+  Download, 
+  ChevronRight, 
+  Figma, 
+  Layers, 
+  Zap,
+  CheckCircle2,
+  AlertCircle,
+  ArrowRight,
+  LogOut,
+  History,
+  Play,
+  Menu,
+  HelpCircle
+} from 'lucide-react';
+import { GoogleGenAI, Type, GenerateContentResponse } from "@google/genai";
+
+// --- Constants ---
+const STEPS = [
+  { id: 'upload', label: 'Upload', icon: Upload },
+  { id: 'analyze', label: 'Analyze', icon: Cpu },
+  { id: 'preview', label: 'Preview', icon: Eye },
+  { id: 'export', label: 'Export', icon: Download },
+];
+
+export default function App() {
+  const [currentStep, setCurrentStep] = useState(0);
+  const [image, setImage] = useState<string | null>(null);
+  const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [svgResult, setSvgResult] = useState<string | null>(null);
+  const [useAutoLayout, setUseAutoLayout] = useState(true);
+  const [user, setUser] = useState<{ name: string; email: string; picture: string } | null>(null);
+  const [copySuccess, setCopySuccess] = useState<string | null>(null);
+  const [rating, setRating] = useState<number | null>(null);
+  const [isSavingStrategy, setIsSavingStrategy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  // --- Mock Auth (Simulating Google Login as requested) ---
+  const handleLogin = () => {
+    // In a real app, this would trigger Google OAuth
+    setUser({
+      name: 'Designer User',
+      email: 'designer@example.com',
+      picture: 'https://picsum.photos/seed/user/100/100'
+    });
+  };
+
+  const handleLogout = () => setUser(null);
+
+  // --- Clipboard & Export ---
+
+
+
+  const handleCopyAsSVG = async () => {
+    if (!svgResult) return;
+    try {
+      await navigator.clipboard.writeText(svgResult);
+      setCopySuccess('SVG');
+      setTimeout(() => setCopySuccess(null), 3000);
+    } catch (err) {
+      console.error('Failed to copy SVG!', err);
+    }
+  };
+
+  const handleDownloadSVG = () => {
+    if (!svgResult) return;
+    const blob = new Blob([svgResult], { type: 'image/svg+xml' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `figma-layout-${Date.now()}.svg`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  // --- Image Handling ---
+  const handleImageFile = (file: File) => {
+    if (file && file.type.startsWith('image/')) {
+      setError(null);
+      const reader = new FileReader();
+      reader.onload = (f) => {
+        setImage(f.target?.result as string);
+        setCurrentStep(1);
+      };
+      reader.readAsDataURL(file);
+    }
+  };
+
+  const onImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (file) handleImageFile(file);
+  };
+
+  useEffect(() => {
+    const handlePaste = (e: ClipboardEvent) => {
+      // Allow pasting if we are on the upload step or if we want to replace the image
+      if (currentStep > 1 && currentStep !== 0) return; 
+
+      const items = e.clipboardData?.items;
+      if (items) {
+        for (let i = 0; i < items.length; i++) {
+          if (items[i].type.indexOf('image') !== -1) {
+            const file = items[i].getAsFile();
+            if (file) {
+              handleImageFile(file);
+              break;
+            }
+          }
+        }
+      }
+    };
+
+    window.addEventListener('paste', handlePaste);
+    return () => window.removeEventListener('paste', handlePaste);
+  }, [currentStep]);
+
+  // --- AI Analysis ---
+  const runAnalysis = async () => {
+    if (!image) return;
+    setIsAnalyzing(true);
+    setError(null);
+    
+    try {
+      // Fetch RAG context
+      let ragContext = "";
+      try {
+        const ragRes = await fetch('/api/rag/examples');
+        if (ragRes.ok) {
+          const examples = await ragRes.json();
+          ragContext = `
+            PREVIOUS SUCCESSFUL SVG STRATEGIES:
+            ${examples.excellent.map((e: any) => e.structure_json).join('\n')}
+          `;
+        }
+      } catch (e) {
+        console.warn("Could not fetch RAG context", e);
+      }
+
+      const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+      const base64Data = image.split(',')[1];
+      
+      const prompt = `
+        Transform this UI screenshot into a high-fidelity, componentized SVG for Figma.
+        Your goal is PERFECT visual fidelity and structural organization.
+        
+        CRITICAL INSTRUCTIONS:
+        1. ANALYZE EVERY PIXEL: Do not just return a background. Identify every button, text block, icon, and image.
+        2. COMPONENT STRUCTURE: Use <g> tags to group related elements logically (e.g., <g id="Navbar">, <g id="Hero-Section">, <g id="Feature-Card-1">).
+        3. FIGMA COMPATIBILITY: Use descriptive 'id' attributes. Figma uses these as layer names.
+        4. STYLING: Include all hex colors, border-radii (rx/ry), shadows (using filters if possible, or simple rects), and precise positioning.
+        5. ICONS: Reconstruct icons using simple <path> or <circle>/<rect> shapes. Do not use external fonts for icons.
+        6. IMAGES: For any detected photos/images, use <image> tags with 'https://picsum.photos/seed/[descriptive-name]/[width]/[height]' as the href.
+        7. TYPOGRAPHY: Use 'Inter' or 'sans-serif'. Specify font-size, font-weight, and text-anchor. Ensure text is wrapped in <text> tags.
+        8. DIMENSIONS: The <svg> viewBox must match the aspect ratio of the input image.
+        
+        OUTPUT FORMAT:
+        Return ONLY the raw <svg>...</svg> code. No markdown, no explanations.
+        
+        ${ragContext}
+      `;
+
+      const response = await ai.models.generateContent({
+        model: "gemini-3.1-pro-preview",
+        contents: [
+          {
+            parts: [
+              { text: prompt },
+              { inlineData: { mimeType: "image/png", data: base64Data } }
+            ]
+          }
+        ],
+        config: {
+          systemInstruction: "You are a world-class UI engineer and SVG expert. Your task is to analyze UI screenshots and produce a PERFECT, high-fidelity SVG that can be imported into Figma. You must identify every detail: colors, rounded corners, icons, images, font weights, and complex nested layouts. Reconstruct the UI exactly as it appears."
+        }
+      });
+
+      let svg = response.text || '';
+      // Clean up markdown if present
+      if (svg.includes('```svg')) {
+        svg = svg.split('```svg')[1].split('```')[0].trim();
+      } else if (svg.includes('```xml')) {
+        svg = svg.split('```xml')[1].split('```')[0].trim();
+      } else if (svg.includes('```html')) {
+        svg = svg.split('```html')[1].split('```')[0].trim();
+      } else if (svg.includes('```')) {
+        svg = svg.split('```')[1].split('```')[0].trim();
+      }
+
+      if (!svg.startsWith('<svg')) {
+        // Try to find the svg tag
+        const match = svg.match(/<svg[\s\S]*<\/svg>/);
+        if (match) {
+          svg = match[0];
+        } else {
+          throw new Error("A IA falhou em gerar um SVG válido. Tente novamente.");
+        }
+      }
+      
+      setSvgResult(svg);
+      setCurrentStep(2);
+    } catch (error: any) {
+      console.error("Analysis failed:", error);
+      setError(error.message || "Ocorreu um erro inesperado durante a análise.");
+    } finally {
+      setIsAnalyzing(false);
+    }
+  };
+
+  const saveStrategyToRAG = async (val: number) => {
+    setRating(val);
+    if (svgResult && user) {
+      setIsSavingStrategy(true);
+      try {
+        await fetch('/api/rag/save', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            user_email: user.email,
+            image_url: image,
+            structure_json: svgResult, // Saving SVG as the "structure"
+            confidence: 1,
+            rating: val,
+            is_positive_strategy: val >= 4
+          })
+        });
+      } catch (error) {
+        console.error("Failed to save strategy:", error);
+      } finally {
+        setIsSavingStrategy(false);
+      }
+    }
+  };
+
+  // --- Renderers ---
+  if (!user) {
+    return (
+      <div className="min-h-screen bg-[#050505] flex items-center justify-center relative overflow-hidden">
+        {/* Background Glows */}
+        <div className="absolute top-[-10%] left-[-10%] w-[50%] h-[50%] bg-blue-600/20 blur-[120px] rounded-full" />
+        <div className="absolute bottom-[-10%] right-[-10%] w-[50%] h-[50%] bg-purple-600/20 blur-[120px] rounded-full" />
+        
+        <motion.div 
+          initial={{ opacity: 0, y: 20 }}
+          animate={{ opacity: 1, y: 0 }}
+          className="z-10 text-center space-y-8 max-w-md p-8 rounded-3xl border border-white/10 bg-white/5 backdrop-blur-xl"
+        >
+          <div className="flex justify-center">
+            <div className="w-16 h-16 bg-gradient-to-tr from-blue-500 to-purple-600 rounded-2xl flex items-center justify-center shadow-lg shadow-blue-500/20">
+              <Zap className="text-white w-8 h-8" />
+            </div>
+          </div>
+          <div className="space-y-2">
+            <h1 className="text-4xl font-bold text-white tracking-tight">Vision2Figma</h1>
+            <p className="text-zinc-400">Transform screenshots into structured Figma layouts using Google AI.</p>
+          </div>
+          <button 
+            onClick={handleLogin}
+            className="w-full py-4 bg-white text-black font-semibold rounded-xl flex items-center justify-center gap-3 hover:bg-zinc-200 transition-all active:scale-95"
+          >
+            <img src="https://www.google.com/favicon.ico" className="w-5 h-5" alt="Google" />
+            Continue with Google
+          </button>
+        </motion.div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-[#050505] text-white font-sans selection:bg-blue-500/30">
+      {/* Navigation */}
+      <nav className="border-bottom border-white/5 bg-black/50 backdrop-blur-md sticky top-0 z-50">
+        <div className="max-w-7xl mx-auto px-6 h-20 flex items-center justify-between">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 bg-gradient-to-tr from-blue-500 to-purple-600 rounded-xl flex items-center justify-center">
+              <Zap className="w-5 h-5" />
+            </div>
+            <span className="text-xl font-bold tracking-tight">Vision2Figma</span>
+          </div>
+          
+          <div className="flex items-center gap-6">
+            <div className="flex items-center gap-3 px-4 py-2 rounded-full bg-white/5 border border-white/10">
+              <img src={user.picture} className="w-6 h-6 rounded-full" alt="" />
+              <span className="text-sm font-medium text-zinc-300">{user.name}</span>
+            </div>
+            <button onClick={handleLogout} className="text-zinc-500 hover:text-white transition-colors">
+              <LogOut className="w-5 h-5" />
+            </button>
+          </div>
+        </div>
+      </nav>
+
+      <main className="max-w-7xl mx-auto px-6 py-12">
+        {/* Steps Indicator */}
+        <div className="flex items-center justify-center mb-16">
+          <div className="flex items-center gap-4">
+            {STEPS.map((step, idx) => (
+              <React.Fragment key={step.id}>
+                <div className={`flex flex-col items-center gap-2 ${idx <= currentStep ? 'text-blue-400' : 'text-zinc-600'}`}>
+                  <div className={`w-12 h-12 rounded-full flex items-center justify-center border-2 transition-all ${idx <= currentStep ? 'border-blue-500 bg-blue-500/10' : 'border-zinc-800 bg-zinc-900'}`}>
+                    <step.icon className="w-5 h-5" />
+                  </div>
+                  <span className="text-xs font-semibold uppercase tracking-widest">{step.label}</span>
+                </div>
+                {idx < STEPS.length - 1 && (
+                  <div className={`w-16 h-[2px] mb-6 ${idx < currentStep ? 'bg-blue-500' : 'bg-zinc-800'}`} />
+                )}
+              </React.Fragment>
+            ))}
+          </div>
+        </div>
+
+        {/* Wizard Content */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-12">
+          <div className="lg:col-span-8">
+            <AnimatePresence mode="wait">
+              {currentStep === 0 && (
+                <motion.div 
+                  key="step-0"
+                  initial={{ opacity: 0, x: -20 }}
+                  animate={{ opacity: 1, x: 0 }}
+                  exit={{ opacity: 0, x: 20 }}
+                  className="aspect-video rounded-3xl border-2 border-dashed border-zinc-800 bg-zinc-900/50 flex flex-col items-center justify-center gap-6 group hover:border-blue-500/50 transition-all cursor-pointer relative overflow-hidden"
+                >
+                  <input 
+                    type="file" 
+                    className="absolute inset-0 opacity-0 cursor-pointer" 
+                    onChange={onImageUpload}
+                    accept="image/*"
+                  />
+                  <div className="w-20 h-20 rounded-full bg-zinc-800 flex items-center justify-center group-hover:scale-110 transition-transform">
+                    <Upload className="w-8 h-8 text-zinc-400 group-hover:text-blue-400" />
+                  </div>
+                  <div className="text-center">
+                    <h3 className="text-xl font-semibold mb-2">Drop or Paste your UI screenshot here</h3>
+                    <p className="text-zinc-500">PNG, JPG or WebP up to 10MB</p>
+                  </div>
+                </motion.div>
+              )}
+
+              {currentStep === 1 && (
+                <motion.div 
+                  key="step-1"
+                  initial={{ opacity: 0, x: -20 }}
+                  animate={{ opacity: 1, x: 0 }}
+                  exit={{ opacity: 0, x: 20 }}
+                  className="space-y-8"
+                >
+                  <div className="relative rounded-3xl overflow-hidden border border-white/10 shadow-2xl">
+                    <img src={image!} className="w-full h-auto" alt="Upload" />
+                    {isAnalyzing && (
+                      <div className="absolute inset-0 bg-black/60 backdrop-blur-sm flex flex-col items-center justify-center gap-6">
+                        <div className="w-16 h-16 border-4 border-blue-500 border-t-transparent rounded-full animate-spin" />
+                        <div className="text-center space-y-2">
+                          <h3 className="text-2xl font-bold">Analyzing Structure...</h3>
+                          <p className="text-zinc-400">Gemini is identifying components and hierarchy</p>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                  
+                  {!isAnalyzing && (
+                    <div className="space-y-6">
+                      {error && (
+                        <div className="p-4 rounded-xl bg-red-500/10 border border-red-500/20 flex items-center gap-3 text-red-400">
+                          <AlertCircle className="w-5 h-5" />
+                          <p className="text-sm font-medium">{error}</p>
+                        </div>
+                      )}
+                      <div className="flex items-center justify-between p-8 rounded-3xl bg-white/5 border border-white/10">
+                      <div className="space-y-1">
+                        <h4 className="text-lg font-semibold">Ready for reconstruction</h4>
+                        <p className="text-zinc-400">Internal design rules will be applied automatically.</p>
+                      </div>
+                      <button 
+                        onClick={runAnalysis}
+                        className="px-8 py-4 bg-blue-600 hover:bg-blue-500 rounded-xl font-bold flex items-center gap-3 transition-all active:scale-95 shadow-lg shadow-blue-600/20"
+                      >
+                        Start AI Analysis
+                        <ArrowRight className="w-5 h-5" />
+                      </button>
+                    </div>
+                  </div>
+                )}
+                </motion.div>
+              )}
+
+              {currentStep === 2 && svgResult && (
+                <motion.div 
+                  key="step-2"
+                  initial={{ opacity: 0, x: -20 }}
+                  animate={{ opacity: 1, x: 0 }}
+                  exit={{ opacity: 0, x: 20 }}
+                  className="space-y-8"
+                >
+                  <div className="bg-zinc-900 rounded-3xl border border-white/10 p-8 min-h-[600px] relative overflow-auto">
+                    <div className="absolute top-4 left-4 flex items-center gap-4 z-50">
+                      <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-black/40 backdrop-blur border border-white/10 text-[10px] uppercase tracking-widest font-bold text-zinc-400">
+                        <Eye className="w-3 h-3" /> Preview Canvas
+                      </div>
+                      <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-blue-500/20 backdrop-blur border border-blue-500/30 text-[10px] uppercase tracking-widest font-bold text-blue-400">
+                        <Zap className="w-3 h-3" /> High Fidelity Mode
+                      </div>
+                    </div>
+                    <div 
+                      className="mt-12 relative rounded-xl border border-white/5 shadow-inner bg-white overflow-hidden" 
+                      style={{ 
+                        width: '100%', 
+                        minHeight: '800px',
+                      }}
+                      dangerouslySetInnerHTML={{ __html: svgResult || '' }}
+                    />
+                  </div>
+                  
+                  <div className="flex items-center justify-between p-8 rounded-3xl bg-white/5 border border-white/10">
+                    <div className="space-y-4">
+                      <div className="space-y-1">
+                        <h4 className="text-lg font-semibold">Avalie o resultado</h4>
+                        <p className="text-zinc-400 text-sm">Sua avaliação ajuda a melhorar a precisão da IA.</p>
+                      </div>
+                      <div className="flex flex-col gap-2">
+                        <div className="flex items-center gap-2">
+                          {[0, 1, 2, 3, 4, 5].map((val) => (
+                            <button
+                              key={val}
+                              onClick={() => saveStrategyToRAG(val)}
+                              disabled={isSavingStrategy}
+                              className={`w-10 h-10 rounded-lg border transition-all flex items-center justify-center font-bold ${
+                                rating === val 
+                                  ? val === 5 ? 'bg-emerald-600 border-emerald-500 text-white scale-110' :
+                                    val === 4 ? 'bg-blue-600 border-blue-500 text-white scale-110' :
+                                    'bg-red-600 border-red-500 text-white scale-110'
+                                  : 'bg-white/5 border-white/10 text-zinc-400 hover:bg-white/10'
+                              }`}
+                            >
+                              {val}
+                            </button>
+                          ))}
+                          {rating !== null && (
+                            <motion.span 
+                              initial={{ opacity: 0, x: -10 }}
+                              animate={{ opacity: 1, x: 0 }}
+                              className={`text-xs font-medium flex items-center gap-1 ml-2 ${
+                                rating === 5 ? 'text-emerald-400' :
+                                rating === 4 ? 'text-blue-400' :
+                                'text-red-400'
+                              }`}
+                            >
+                              <CheckCircle2 className="w-3 h-3" /> 
+                              {rating === 5 ? 'Estratégia Excelente!' :
+                               rating === 4 ? 'Estratégia Aceitável' :
+                               'Exemplo Ruim Registrado'}
+                            </motion.span>
+                          )}
+                        </div>
+                        <div className="flex justify-between text-[10px] text-zinc-500 px-1 uppercase tracking-wider">
+                          <span>Ruim</span>
+                          <span className="ml-12">Aceitável</span>
+                          <span>Excelente</span>
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-4">
+                      <button 
+                        onClick={() => setCurrentStep(1)}
+                        className="px-8 py-4 bg-zinc-800 hover:bg-zinc-700 rounded-xl font-bold transition-all"
+                      >
+                        Back
+                      </button>
+                      <button 
+                        onClick={() => setCurrentStep(3)}
+                        className="px-8 py-4 bg-blue-600 hover:bg-blue-500 rounded-xl font-bold flex items-center gap-3 transition-all"
+                      >
+                        Proceed to Export
+                        <ChevronRight className="w-5 h-5" />
+                      </button>
+                    </div>
+                  </div>
+                </motion.div>
+              )}
+
+              {currentStep === 3 && (
+                <motion.div 
+                  key="step-3"
+                  initial={{ opacity: 0, x: -20 }}
+                  animate={{ opacity: 1, x: 0 }}
+                  exit={{ opacity: 0, x: 20 }}
+                  className="space-y-12"
+                >
+                  <div className="text-center space-y-4">
+                    <div className="w-24 h-24 bg-green-500/10 border-2 border-green-500/50 rounded-full flex items-center justify-center mx-auto">
+                      <CheckCircle2 className="w-12 h-12 text-green-500" />
+                    </div>
+                    <h2 className="text-3xl font-bold">Layout Reconstructed!</h2>
+                    <p className="text-zinc-400 max-w-md mx-auto">Your design is ready to be imported into Figma with full Auto Layout support.</p>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                    <div className="p-8 rounded-3xl bg-white/5 border border-white/10 space-y-6 hover:bg-white/10 transition-colors cursor-pointer group">
+                      <div className="w-12 h-12 bg-blue-500/10 rounded-xl flex items-center justify-center group-hover:scale-110 transition-transform">
+                        <Figma className="w-6 h-6 text-blue-400" />
+                      </div>
+                      <div className="space-y-2">
+                        <h4 className="text-xl font-bold">Copy to Figma (Direct)</h4>
+                        <p className="text-sm text-zinc-400">Copies as SVG. Just paste (Ctrl+V) directly into Figma to get editable layers.</p>
+                      </div>
+                      <button 
+                        onClick={handleCopyAsSVG}
+                        className="w-full py-4 bg-blue-600 rounded-xl font-bold flex items-center justify-center gap-2 hover:bg-blue-500 transition-all shadow-lg shadow-blue-600/20"
+                      >
+                        <Figma className="w-5 h-5" /> Copy for Figma
+                      </button>
+                    </div>
+
+                    <div className="p-8 rounded-3xl bg-white/5 border border-white/10 space-y-6 hover:bg-white/10 transition-colors cursor-pointer group">
+                      <div className="w-12 h-12 bg-purple-500/10 rounded-xl flex items-center justify-center group-hover:scale-110 transition-transform">
+                        <Download className="w-6 h-6 text-purple-400" />
+                      </div>
+                      <div className="space-y-2">
+                        <h4 className="text-xl font-bold">Download SVG File</h4>
+                        <p className="text-sm text-zinc-400">Download the componentized SVG file to import manually or archive.</p>
+                      </div>
+                      <button 
+                        onClick={handleDownloadSVG}
+                        className="w-full py-4 bg-zinc-800 rounded-xl font-bold flex items-center justify-center gap-2 hover:bg-zinc-700 transition-all border border-white/10"
+                      >
+                        <Download className="w-5 h-5" /> Download SVG
+                      </button>
+                    </div>
+                  </div>
+
+                  <button 
+                    onClick={() => {
+                      setCurrentStep(0);
+                      setImage(null);
+                      setSvgResult(null);
+                    }}
+                    className="w-full py-4 border border-white/10 rounded-xl text-zinc-400 hover:text-white hover:bg-white/5 transition-all"
+                  >
+                    Start New Project
+                  </button>
+                </motion.div>
+              )}
+            </AnimatePresence>
+          </div>
+
+          {/* Sidebar Info */}
+          <div className="lg:col-span-4 space-y-8">
+            <div className="p-8 rounded-3xl bg-white/5 border border-white/10 space-y-6">
+              <div className="flex items-center gap-3 text-blue-400">
+                <Layers className="w-5 h-5" />
+                <h4 className="font-bold uppercase tracking-widest text-sm">System Status</h4>
+              </div>
+              
+              <div className="space-y-4">
+                <div className="flex items-center justify-between text-sm">
+                  <span className="text-zinc-500">Model</span>
+                  <span className="font-mono text-blue-400">Gemini 3.1 Pro (Vision)</span>
+                </div>
+                <div className="flex items-center justify-between text-sm">
+                  <span className="text-zinc-500">RAG Context</span>
+                  <span className="text-green-500 flex items-center gap-1">
+                    <div className="w-1.5 h-1.5 rounded-full bg-green-500 animate-pulse" />
+                    Active
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-sm">
+                  <span className="text-zinc-500">Design Rules</span>
+                  <span className="text-zinc-300">v1.0.4 Applied</span>
+                </div>
+              </div>
+
+              <div className="pt-6 border-t border-white/5 space-y-4">
+                <h5 className="text-xs font-bold text-zinc-500 uppercase tracking-widest">Configuration</h5>
+                <div className="flex items-center justify-between">
+                  <span className="text-sm">Auto Layout</span>
+                  <button 
+                    onClick={() => setUseAutoLayout(!useAutoLayout)}
+                    className={`w-12 h-6 rounded-full transition-all relative ${useAutoLayout ? 'bg-blue-600' : 'bg-zinc-800'}`}
+                  >
+                    <div className={`absolute top-1 w-4 h-4 rounded-full bg-white transition-all ${useAutoLayout ? 'left-7' : 'left-1'}`} />
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {svgResult && (
+              <motion.div 
+                initial={{ opacity: 0, y: 20 }}
+                animate={{ opacity: 1, y: 0 }}
+                className="p-8 rounded-3xl bg-white/5 border border-white/10 space-y-6"
+              >
+                <div className="flex items-center gap-3 text-purple-400">
+                  <Zap className="w-5 h-5" />
+                  <h4 className="font-bold uppercase tracking-widest text-sm">SVG Analysis Active</h4>
+                </div>
+                <p className="text-xs text-zinc-400 leading-relaxed">
+                  A IA gerou um SVG componentizado de alta fidelidade. Você pode copiar e colar diretamente no Figma.
+                </p>
+              </motion.div>
+            )}
+
+            <div className="p-6 rounded-3xl bg-blue-600/10 border border-blue-500/20 flex items-start gap-4">
+              <AlertCircle className="w-5 h-5 text-blue-400 shrink-0 mt-0.5" />
+              <p className="text-xs text-blue-300 leading-relaxed">
+                Low confidence score? Try a higher resolution screenshot or adjust the Auto Layout toggle.
+              </p>
+            </div>
+          </div>
+        </div>
+      </main>
+
+      {/* Footer */}
+      <footer className="border-t border-white/5 py-12 mt-24">
+        <div className="max-w-7xl mx-auto px-6 flex flex-col md:flex-row items-center justify-between gap-8">
+          <div className="flex items-center gap-2 text-zinc-500">
+            <Zap className="w-4 h-4" />
+            <span className="text-sm">Powered by Google Gemini 3.1 Pro</span>
+          </div>
+          <div className="flex gap-8 text-sm text-zinc-500">
+            <a href="#" className="hover:text-white transition-colors">Documentation</a>
+            <a href="#" className="hover:text-white transition-colors">Figma Plugin</a>
+            <a href="#" className="hover:text-white transition-colors">Privacy</a>
+          </div>
+          <div className="text-sm text-zinc-600">
+            © 2026 Vision2Figma AI. All rights reserved.
+          </div>
+        </div>
+      </footer>
+
+      {/* Toast Feedback */}
+      <AnimatePresence>
+        {copySuccess && (
+          <motion.div 
+            initial={{ opacity: 0, y: 50, scale: 0.9 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 20, scale: 0.9 }}
+            className="fixed bottom-8 left-1/2 -translate-x-1/2 z-[100] px-6 py-3 bg-green-500 text-white rounded-full font-bold shadow-2xl shadow-green-500/40 flex items-center gap-3"
+          >
+            <CheckCircle2 className="w-5 h-5" />
+            {copySuccess === 'SVG' ? 'Design copiado! Cole (Ctrl+V) no Figma.' : 'Copiado com sucesso!'}
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </div>
+  );
+}

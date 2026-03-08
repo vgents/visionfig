@@ -1,0 +1,8 @@
+{
+  "name": "Remix: Visionfig",
+  "description": "AI-powered engine to reconstruct visual layouts from images into structured Figma components with Auto Layout support.",
+  "requestFramePermissions": [
+    "camera",
+    "microphone"
+  ]
+}

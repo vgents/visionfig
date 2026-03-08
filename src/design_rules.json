@@ -1,0 +1,188 @@
+{
+  "analysis_pipeline": {
+    "steps": [
+      "detect_canvas_bounds",
+      "identify_major_layout_regions",
+      "detect_components",
+      "group_by_proximity",
+      "detect_text_hierarchy",
+      "detect_images_and_backgrounds",
+      "detect_colors_and_styles",
+      "apply_autolayout",
+      "generate_figma_structure"
+    ]
+  },
+
+  "canvas_rules": {
+    "detect_canvas_size": true,
+    "max_canvas_width": 1440,
+    "grid_detection": true,
+    "grid_columns_preferred": [8, 12],
+    "safe_padding_default": 64
+  },
+
+  "layout_rules": {
+    "solid_components": "frame",
+    "container_type": "frame",
+    "group_type": "group",
+    "background_layer_type": "rectangle",
+    "image_layer_type": "image",
+
+    "proximity_grouping": true,
+    "grouping_distance_threshold": 24,
+
+    "section_detection": true,
+    "section_spacing_threshold": 80,
+
+    "z_index_detection": true,
+    "overlap_handling": "preserve_layers",
+
+    "cta_priority": "highest",
+    "cta_detection_rules": {
+      "color_contrast_priority": true,
+      "button_shape_detection": true,
+      "text_patterns": ["comprar", "inscrever", "começar", "saiba mais", "download"]
+    }
+  },
+
+  "component_detection": {
+    "detect_buttons": true,
+    "detect_cards": true,
+    "detect_navbars": true,
+    "detect_footers": true,
+    "detect_forms": true,
+    "detect_lists": true,
+
+    "button_rules": {
+      "min_height": 32,
+      "border_radius_detection": true,
+      "padding_detection": true
+    },
+
+    "card_rules": {
+      "detect_shadow": true,
+      "detect_border": true,
+      "detect_internal_padding": true
+    }
+  },
+
+  "typography_rules": {
+    "font_family_detection": true,
+    "font_weight_detection": true,
+    "line_height_detection": true,
+    "letter_spacing_detection": true,
+
+    "text_hierarchy": {
+      "largest_text": "H1",
+      "large_text": "H2",
+      "medium_text": "H3",
+      "small_text": "Body",
+      "tiny_text": "Caption"
+    },
+
+    "hierarchy_detection_method": [
+      "font_size",
+      "font_weight",
+      "position_in_layout"
+    ],
+
+    "text_alignment_detection": true
+  },
+
+  "color_rules": {
+    "primary_color_detection": true,
+    "secondary_color_detection": true,
+    "accent_color_detection": true,
+
+    "color_palette_extraction": true,
+    "max_palette_colors": 8,
+
+    "color_variation_tolerance": 8,
+    "gradient_detection": true,
+
+    "background_overlay_detection": true,
+    "opacity_detection": true
+  },
+
+  "image_rules": {
+    "detect_background_images": true,
+    "detect_inline_images": true,
+    "detect_icons": true,
+
+    "image_fill_mode_detection": [
+      "fill",
+      "fit",
+      "tile"
+    ],
+
+    "background_overlay_detection": true,
+    "image_mask_detection": true,
+    "blur_effect_detection": true
+  },
+
+  "effects_rules": {
+    "shadow_detection": true,
+    "shadow_types": [
+      "drop_shadow",
+      "inner_shadow"
+    ],
+
+    "blur_detection": true,
+    "background_blur_detection": true,
+
+    "border_detection": true,
+    "border_radius_detection": true
+  },
+
+  "autolayout_rules": {
+    "auto_apply": true,
+
+    "default_direction": "vertical",
+
+    "direction_detection": true,
+
+    "spacing_auto_detect": true,
+    "padding_auto_detect": true,
+
+    "alignment_detection": [
+      "left",
+      "center",
+      "right",
+      "space_between"
+    ],
+
+    "wrap_detection": true
+  },
+
+  "responsive_rules": {
+    "detect_responsive_patterns": true,
+
+    "common_breakpoints": [
+      1440,
+      1280,
+      1024,
+      768,
+      480
+    ],
+
+    "stack_columns_on_small": true
+  },
+
+  "figma_output_rules": {
+    "use_components_for_repeated_elements": true,
+    "component_repetition_threshold": 3,
+
+    "create_styles_for": [
+      "colors",
+      "text_styles",
+      "effects"
+    ],
+
+    "naming_convention": {
+      "frames": "Section/{name}",
+      "components": "Component/{type}",
+      "images": "Image/{index}",
+      "text": "Text/{hierarchy}"
+    }
+  }
+}
