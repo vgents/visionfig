@@ -17,3 +17,9 @@ alter table public.app_secrets enable row level security;
 -- 3. Inserir/atualizar manualmente (opcional - o admin pode fazer pelo Dashboard):
 insert into public.app_secrets (key, value) values ('GEMINI_API_KEY', '')
 on conflict (key) do update set value = excluded.value, updated_at = now();
+
+-- Mercado Pago (Checkout Transparente)
+insert into public.app_secrets (key, value) values ('MERCADOPAGO_PUBLIC_KEY', '')
+on conflict (key) do update set value = excluded.value, updated_at = now();
+insert into public.app_secrets (key, value) values ('MERCADOPAGO_ACCESS_TOKEN', '')
+on conflict (key) do update set value = excluded.value, updated_at = now();

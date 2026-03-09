@@ -836,6 +836,203 @@ async function startServer() {
     }
   });
 
+  // Packages: listar pacotes à venda (Supabase ou fallback)
+  app.get("/api/packages", async (_req, res) => {
+    const supabase = getSupabaseAdmin();
+    if (supabase) {
+      try {
+        const { data, error } = await supabase.from("packages").select("*").eq("is_active", true).order("sort_order");
+        if (!error && data?.length) return res.json(data);
+      } catch (e) {
+        console.warn("[Packages] Supabase error:", e);
+      }
+    }
+    const fallback = [
+      { id: "1", name: "Standard", slug: "standard", price_brl: 29.9, tokens_included: 3000, balance_brl: 29.9, features: ["3.000 tokens", "~6 designs"], is_popular: false, sort_order: 1 },
+      { id: "2", name: "Premium", slug: "premium", price_brl: 59.9, tokens_included: 8000, balance_brl: 59.9, features: ["8.000 tokens", "~16 designs", "Melhor custo/token"], is_popular: true, sort_order: 2 },
+      { id: "3", name: "Ultimate", slug: "ultimate", price_brl: 99.9, tokens_included: 15000, balance_brl: 99.9, features: ["15.000 tokens", "~30 designs"], is_popular: false, sort_order: 3 },
+    ];
+    res.json(fallback);
+  });
+
+  // Payment: retornar Public Key para o frontend (MercadoPago.js)
+  app.get("/api/payment/public-key", async (_req, res) => {
+    const key = process.env.MERCADOPAGO_PUBLIC_KEY || "";
+    res.json({ publicKey: key || null });
+  });
+
+  // Payment: criar pagamento Mercado Pago (Pix ou Cartão)
+  app.post("/api/payment/create", async (req, res) => {
+    const user = (req.session as any).user;
+    if (!user?.email) return res.status(401).json({ error: "Não autenticado" });
+    const { package_id, payment_method, card_token, package_slug, payment_method_id, issuer_id, installments, payer_identification_type, payer_identification_number } = req.body || {};
+    const accessToken = process.env.MERCADOPAGO_ACCESS_TOKEN;
+    if (!accessToken) return res.status(500).json({ error: "Mercado Pago não configurado" });
+
+    const supabase = getSupabaseAdmin();
+    if (!supabase) return res.status(500).json({ error: "Supabase não configurado" });
+
+    let pkg: { id: string; name: string; price_brl: number; tokens_included: number; balance_brl: number } | null = null;
+    if (package_id || package_slug) {
+      const { data } = package_id
+        ? await supabase.from("packages").select("id, name, price_brl, tokens_included, balance_brl").eq("id", package_id).single()
+        : await supabase.from("packages").select("id, name, price_brl, tokens_included, balance_brl").eq("slug", package_slug).single();
+      pkg = data;
+    }
+    if (!pkg) return res.status(400).json({ error: "Pacote não encontrado" });
+
+    const amount = Number(pkg.price_brl ?? pkg.balance_brl ?? 0);
+    if (amount <= 0) return res.status(400).json({ error: "Valor inválido" });
+
+    const { data: u } = await supabase.from("users").select("id").eq("email", user.email).maybeSingle();
+    if (!u) return res.status(404).json({ error: "Usuário não encontrado" });
+
+    const externalRef = `pkg_${pkg.id}_${u.id}_${Date.now()}`;
+
+    const body: Record<string, unknown> = {
+      transaction_amount: amount,
+      description: `Pacote ${pkg.name} - ${pkg.tokens_included} tokens`,
+      external_reference: externalRef,
+      payer: { email: user.email },
+    };
+
+    if (payment_method === "pix") {
+      body.payment_method_id = "pix";
+    } else if (payment_method === "card" && card_token) {
+      body.payment_method_id = payment_method_id || "visa";
+      body.token = card_token;
+      body.installments = installments || 1;
+      if (issuer_id) body.issuer_id = Number(issuer_id);
+      if (payer_identification_type && payer_identification_number) {
+        (body.payer as any).identification = { type: payer_identification_type, number: payer_identification_number };
+      }
+    } else {
+      return res.status(400).json({ error: "Meio de pagamento inválido" });
+    }
+
+    try {
+      const idempotencyKey = crypto.randomUUID();
+      const mpRes = await fetch("https://api.mercadopago.com/v1/payments", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${accessToken}`,
+          "X-Idempotency-Key": idempotencyKey,
+        },
+        body: JSON.stringify(body),
+      });
+      let mpData: any = {};
+      try {
+        const text = await mpRes.text();
+        mpData = text ? JSON.parse(text) : {};
+      } catch (parseErr) {
+        console.error("[Payment] MP response parse error:", parseErr);
+        return res.status(500).json({ error: "Resposta inválida do Mercado Pago" });
+      }
+
+      if (!mpRes.ok) {
+        console.error("[Payment] MP error:", mpRes.status, mpData);
+        const msg = mpData.message || mpData.error || mpData.cause || "Falha ao criar pagamento";
+        const detail = mpData.status_detail ? ` (${mpData.status_detail})` : "";
+        return res.status(400).json({ error: msg + detail });
+      }
+
+      try {
+        const txDataFull = {
+          user_id: u.id,
+          amount,
+          status: mpData.status || "pending",
+          payment_method: payment_method,
+          mercado_pago_id: String(mpData.id || ""),
+          external_reference: externalRef,
+          description: `Pacote ${pkg.name}`,
+          package_id: pkg.id,
+          tokens_included: pkg.tokens_included ?? 0,
+          package_name: pkg.name,
+        };
+        const txRes = await supabase.from("transactions").insert(txDataFull as any);
+        if (txRes.error) {
+          const txDataBasic = { user_id: u.id, amount, status: mpData.status || "pending", payment_method, mercado_pago_id: String(mpData.id || ""), external_reference: externalRef, description: `Pacote ${pkg.name}` };
+          const txRes2 = await supabase.from("transactions").insert(txDataBasic as any);
+          if (txRes2.error) console.warn("[Payment] transactions insert:", txRes2.error.message);
+        }
+      } catch (txErr: any) {
+        console.warn("[Payment] transactions insert error:", txErr?.message || txErr);
+      }
+
+      if (mpData.status === "approved") {
+        await applyPaymentToWallet(supabase, u.id, amount, pkg.tokens_included);
+        return res.json({ success: true, status: "approved", payment_id: mpData.id, wallet_updated: true });
+      }
+
+      if (payment_method === "pix" && mpData.point_of_interaction) {
+        return res.json({
+          success: true,
+          status: "pending",
+          payment_id: mpData.id,
+          qr_code: mpData.point_of_interaction?.transaction_data?.qr_code,
+          qr_code_base64: mpData.point_of_interaction?.transaction_data?.qr_code_base64,
+          ticket_url: mpData.point_of_interaction?.transaction_data?.ticket_url,
+        });
+      }
+
+      res.json({ success: true, status: mpData.status || "pending", payment_id: mpData.id });
+    } catch (e: any) {
+      console.error("[Payment] Create error:", e);
+      const msg = e?.message || (typeof e === "string" ? e : "Falha ao processar pagamento");
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // Webhook Mercado Pago (notificações de pagamento)
+  app.post("/api/payment/webhook", async (req, res) => {
+    res.status(200).send("OK");
+    const data = req.body;
+    if (data?.type === "payment" && data?.data?.id) {
+      const paymentId = data.data.id;
+      try {
+        const accessToken = process.env.MERCADOPAGO_ACCESS_TOKEN;
+        if (!accessToken) return;
+        const mpRes = await fetch(`https://api.mercadopago.com/v1/payments/${paymentId}`, {
+          headers: { Authorization: `Bearer ${accessToken}` },
+        });
+        const payment = await mpRes.json();
+        if (payment.status === "approved" && payment.external_reference) {
+          const match = payment.external_reference.match(/^pkg_(.+)_(.+)_(\d+)$/);
+          if (match) {
+            const [, pkgId, userId] = match;
+            const supabase = getSupabaseAdmin();
+            if (supabase) {
+              const { data: pkg } = await supabase.from("packages").select("tokens_included, price_brl").eq("id", pkgId).single();
+              if (pkg) {
+                await applyPaymentToWallet(supabase, userId, Number(payment.transaction_amount), pkg.tokens_included);
+                await supabase.from("transactions").update({ status: "approved" }).eq("mercado_pago_id", String(paymentId));
+              }
+            }
+          }
+        }
+      } catch (e) {
+        console.error("[Payment Webhook]", e);
+      }
+    }
+  });
+
+  async function applyPaymentToWallet(
+    supabase: ReturnType<typeof createClient>,
+    userId: string,
+    amountBRL: number,
+    tokensToAdd: number
+  ) {
+    const { data: w } = await supabase.from("wallets").select("balance, tokens_balance").eq("user_id", userId).maybeSingle();
+    const curBal = Number(w?.balance ?? 0);
+    const curTokens = Math.floor(Number((w as any)?.tokens_balance ?? 0));
+    await supabase.from("wallets").update({
+      balance: curBal + amountBRL,
+      tokens_balance: curTokens + tokensToAdd,
+      updated_at: new Date().toISOString(),
+    }).eq("user_id", userId);
+  }
+
   // Wallet: Recarga (BRL + tokens). balance = reais, tokens_balance = tokens.
   app.post("/api/wallet/topup", async (req, res) => {
     const user = (req.session as any).user;

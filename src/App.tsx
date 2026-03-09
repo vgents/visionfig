@@ -28,6 +28,8 @@ import {
   Settings,
   X,
   Activity,
+  Home,
+  XCircle,
   Plus,
   Trash2,
   CreditCard,
@@ -37,6 +39,7 @@ import ReactCrop, { type Crop, type PixelCrop, centerCrop, makeAspectCrop } from
 import 'react-image-crop/dist/ReactCrop.css';
 
 import { supabase, type Profile, type UserUsage, type Wallet } from './lib/supabase';
+import { useCart } from './contexts/CartContext';
 import { User as SupabaseUser } from '@supabase/supabase-js';
 import designRules from './design_rules.json';
 import {
@@ -569,7 +572,9 @@ export default function App() {
     if (!svgResult) return null;
     let finalSvg = svgResult;
     Object.entries(imageMap).forEach(([original, mapped]) => {
-      finalSvg = finalSvg.replace(new RegExp(original.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g'), mapped);
+      const escapedOriginal = original.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const safeMapped = mapped.replace(/\$/g, '$$'); // escape $ in replacement
+      finalSvg = finalSvg.replace(new RegExp(escapedOriginal, 'g'), safeMapped);
     });
     return finalSvg;
   }, [svgResult, imageMap]);
@@ -581,7 +586,12 @@ export default function App() {
   const [useApiForUsage, setUseApiForUsage] = useState(false); // true = usuário Google (dados via API)
   const [isAuthChecking, setIsAuthChecking] = useState(true);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
-  const [showTopUp, setShowTopUp] = useState(false);
+  const [isPlansPageOpen, setIsPlansPageOpen] = useState(false);
+  const cart = useCart();
+  const { packages, setPackages, selectedPackage, setSelectedPackage, paymentView, setPaymentView, paymentResult, setPaymentResult, paymentPixQr, setPaymentPixQr, clearCart } = cart;
+  const [paymentProcessing, setPaymentProcessing] = useState(false);
+  const [paymentMethodTab, setPaymentMethodTab] = useState<'pix' | 'card'>('pix');
+  const [mpPublicKey, setMpPublicKey] = useState<string | null>(null);
   const [adminUsers, setAdminUsers] = useState<any[]>([]);
   const [copySuccess, setCopySuccess] = useState<string | null>(null);
   const [rating, setRating] = useState<number | null>(null);
@@ -959,13 +969,13 @@ export default function App() {
     const images = doc.querySelectorAll('image');
     const newStatus: Record<string, 'loading' | 'success' | 'error'> = {};
     images.forEach((img) => {
-      const h = img.getAttribute('href');
+      const h = img.getAttribute('href') || img.getAttributeNS('http://www.w3.org/1999/xlink', 'href');
       if (h?.startsWith('/api/image-proxy')) newStatus[h] = 'loading';
     });
     setImageLoadingStatus(newStatus);
 
     const imageTasks = Array.from(images).map(async (img) => {
-      const originalHref = img.getAttribute('href');
+      const originalHref = img.getAttribute('href') || img.getAttributeNS('http://www.w3.org/1999/xlink', 'href');
       if (!originalHref || !originalHref.startsWith('/api/image-proxy')) return;
       const urlParams = new URLSearchParams(originalHref.split('?')[1]);
       const prompt = urlParams.get('prompt') || '';
@@ -1176,7 +1186,8 @@ export default function App() {
     try {
       const parser = new DOMParser();
       const doc = parser.parseFromString(svg, 'image/svg+xml');
-      
+      const useRealistic = !skipRealisticImagesRef.current;
+
       // Ensure standard namespaces are present for Figma compatibility
       const svgEl = doc.documentElement;
       if (svgEl.tagName.toLowerCase() === 'svg') {
@@ -1201,7 +1212,7 @@ export default function App() {
       const images = doc.querySelectorAll('image');
       
       const promises = Array.from(images).map(async (img) => {
-        const href = img.getAttribute('href');
+        const href = img.getAttribute('href') || img.getAttributeNS('http://www.w3.org/1999/xlink', 'href');
         if (!href) return;
 
         // If it's already a data URI, we're good
@@ -1209,18 +1220,25 @@ export default function App() {
 
         // Check if we have it in our image map (most should be here now)
         if (imageMap[href]) {
-          img.setAttribute('href', imageMap[href]);
+          const dataUri = imageMap[href];
+          img.setAttribute('href', dataUri);
+          try { img.setAttributeNS('http://www.w3.org/1999/xlink', 'href', dataUri); } catch (_) {}
           return;
         }
 
-        // Fallback: If it's a proxy URL and NOT in map, try to fetch it one last time with timeout
+        // Fallback: If it's a proxy URL and NOT in map, fetch with type=realistic when option is active
         if (href.startsWith('/api/image-proxy') || href.startsWith('http')) {
           try {
-            const absoluteUrl = href.startsWith('/') ? `${window.location.origin}${href}` : href;
+            let fetchUrl = href.startsWith('/') ? `${window.location.origin}${href}` : href;
+            if (useRealistic && fetchUrl.includes('/api/image-proxy')) {
+              const u = new URL(fetchUrl);
+              u.searchParams.set('type', 'realistic');
+              fetchUrl = u.toString();
+            }
             const controller = new AbortController();
-            const timeoutId = setTimeout(() => controller.abort(), 5000); // 5s timeout per image
+            const timeoutId = setTimeout(() => controller.abort(), 10000); // 10s timeout per image (realistic can take longer)
             
-            const response = await fetch(absoluteUrl, { signal: controller.signal });
+            const response = await fetch(fetchUrl, { signal: controller.signal });
             clearTimeout(timeoutId);
             
             if (!response.ok) throw new Error(`Failed to fetch image: ${response.status}`);
@@ -1266,10 +1284,11 @@ export default function App() {
         }
       });
 
-      // Wait for all embedding tasks with a global timeout
+      // Wait for all embedding tasks with a global timeout (longer when fetching realistic images)
+      const globalTimeout = useRealistic ? 45000 : 15000;
       await Promise.race([
         Promise.all(promises),
-        new Promise((_, reject) => setTimeout(() => reject(new Error("Timeout embedding images")), 15000))
+        new Promise((_, reject) => setTimeout(() => reject(new Error("Timeout embedding images")), globalTimeout))
       ]);
       
       const serialized = new XMLSerializer().serializeToString(doc);
@@ -1670,104 +1689,429 @@ export default function App() {
     }
   };
 
-  const TopUpModal = () => (
+  const CardPaymentForm = ({ publicKey, amount, userEmail, onSuccess, onValidationError, disabled }: {
+    publicKey: string | null;
+    amount: string;
+    userEmail: string;
+    onSuccess: (data: { token: string; payment_method_id: string; issuer_id?: string; installments?: number; identificationType?: string; identificationNumber?: string }) => void;
+    onValidationError?: (msg: string) => void;
+    disabled: boolean;
+  }) => {
+    const formRef = useRef<HTMLFormElement>(null);
+    const onSuccessRef = useRef(onSuccess);
+    const onValidationErrorRef = useRef(onValidationError);
+    const [formId] = useState(() => 'mp-card-form-' + Date.now());
+    onSuccessRef.current = onSuccess;
+    onValidationErrorRef.current = onValidationError;
+
+    // Garante amount com 2 decimais e valores nunca undefined (evita erro .replace no SDK)
+    const safeAmount = Number(amount || 0).toFixed(2);
+    const safeEmail = String(userEmail ?? '');
+
+    useEffect(() => {
+      if (!publicKey) return;
+      const MercadoPago = (window as any).MercadoPago;
+      if (!MercadoPago) return;
+      const timer = setTimeout(() => {
+        const formEl = document.getElementById(formId);
+        if (!formEl) return;
+        if ((window as any).__mpCardFormInit?.has(formId)) return;
+        try {
+          ((window as any).__mpCardFormInit ??= new Set()).add(formId);
+          const mp = new MercadoPago(publicKey);
+          const cardForm = mp.cardForm({
+            amount: safeAmount,
+            iframe: true,
+            form: {
+              id: formId,
+              cardNumber: { id: formId + '-card-number', placeholder: 'Número do cartão' },
+              expirationDate: { id: formId + '-expiry', placeholder: 'MM/YY' },
+              securityCode: { id: formId + '-cvv', placeholder: 'CVV' },
+              cardholderName: { id: formId + '-holder', placeholder: 'Nome no cartão' },
+              issuer: { id: formId + '-issuer', placeholder: 'Banco emissor' },
+              installments: { id: formId + '-installments', placeholder: 'Parcelas' },
+              identificationType: { id: formId + '-doc-type', placeholder: 'Tipo de documento' },
+              identificationNumber: { id: formId + '-doc-number', placeholder: 'CPF' },
+              cardholderEmail: { id: formId + '-email', placeholder: 'E-mail' },
+            },
+            callbacks: {
+              onFormMounted: (err: any) => { if (err) console.warn('CardForm mount:', err); },
+              onError: (err: any) => {
+                console.warn('CardForm error:', err);
+                const cb = onValidationErrorRef.current;
+                if (!cb) return;
+                const first = Array.isArray(err) ? err[0] : err;
+                const d = first?.data ?? first;
+                const msgs = Array.isArray(d?.errorMessages) ? d.errorMessages : [];
+                const field = d?.field;
+                const fieldLabel = field === 'expirationDate' ? 'Data de validade' : field === 'cardNumber' ? 'Número do cartão' : field === 'securityCode' ? 'CVV' : field || 'cartão';
+                const txt = msgs.length
+                  ? `${fieldLabel}: ${msgs.join(', ')}`
+                  : first?.message || first?.cause
+                    ? String(first.message || first.cause)
+                    : `Não foi possível criar o token. Verifique os dados (número, validade MM/AA, CVV, nome, CPF). Use credenciais de teste (chave TEST-...) para cartões de teste.`;
+                cb(txt);
+              },
+              onSubmit: (e: Event) => {
+                e.preventDefault();
+                if (disabled) return;
+                const data = cardForm.getCardFormData();
+                if (data.token) {
+                  onSuccessRef.current({
+                    token: data.token,
+                    payment_method_id: data.paymentMethodId,
+                    issuer_id: data.issuerId,
+                    installments: Number(data.installments) || 1,
+                    identificationType: data.identificationType,
+                    identificationNumber: data.identificationNumber,
+                  });
+                }
+              },
+            },
+          });
+        } catch (err) {
+          console.error('CardForm init:', err);
+        }
+      }, 250);
+      return () => clearTimeout(timer);
+    }, [publicKey, safeAmount, formId]);
+
+    if (!publicKey) {
+      return (
+        <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/20 text-amber-400 text-sm">
+          Mercado Pago não configurado. Configure as credenciais no painel.
+        </div>
+      );
+    }
+
+    return (
+      <form id={formId} className="space-y-4 max-w-md" ref={formRef}>
+        <style>{`
+          #${formId} input, #${formId} select { color: #f4f4f5 !important; background-color: transparent !important; border: none !important; outline: none !important; }
+          #${formId} input::placeholder { color: #71717a !important; }
+          [id^="${formId}-card-number"], [id^="${formId}-expiry"], [id^="${formId}-cvv"] { display: block !important; min-height: 44px !important; width: 100% !important; pointer-events: auto !important; }
+          [id^="${formId}-card-number"] iframe, [id^="${formId}-expiry"] iframe, [id^="${formId}-cvv"] iframe { width: 100% !important; min-height: 44px !important; display: block !important; pointer-events: auto !important; }
+        `}</style>
+        <div className="grid grid-cols-2 gap-3">
+          <div className="col-span-2">
+            <label className="block text-xs font-bold text-zinc-400 uppercase tracking-wider mb-1">Número do cartão</label>
+            <div id={formId + '-card-number'} className="min-h-[44px] w-full px-3 py-2 rounded-lg bg-zinc-800/90 border border-zinc-600/50" />
+          </div>
+          <div>
+            <label className="block text-xs font-bold text-zinc-400 uppercase tracking-wider mb-1">Validade</label>
+            <div id={formId + '-expiry'} className="min-h-[44px] w-full px-3 py-2 rounded-lg bg-zinc-800/90 border border-zinc-600/50" />
+            <p className="mt-1 text-[10px] text-zinc-500">Formato: MM/AA (ex: 11/30)</p>
+          </div>
+          <div>
+            <label className="block text-xs font-bold text-zinc-400 uppercase tracking-wider mb-1">CVV</label>
+            <div id={formId + '-cvv'} className="min-h-[44px] w-full px-3 py-2 rounded-lg bg-zinc-800/90 border border-zinc-600/50" />
+          </div>
+          <div className="col-span-2">
+            <label className="block text-xs font-bold text-zinc-400 uppercase tracking-wider mb-1">Nome no cartão</label>
+            <input id={formId + '-holder'} type="text" placeholder="Como está no cartão" className="w-full h-11 px-3 rounded-lg bg-zinc-800/90 border border-zinc-600/50 text-zinc-100 placeholder-zinc-500 focus:border-emerald-500/50 focus:ring-1 focus:ring-emerald-500/30" />
+          </div>
+          <div>
+            <label className="block text-xs font-bold text-zinc-400 uppercase tracking-wider mb-1">CPF</label>
+            <input id={formId + '-doc-number'} type="text" placeholder="000.000.000-00" className="w-full h-11 px-3 rounded-lg bg-zinc-800/90 border border-zinc-600/50 text-zinc-100 placeholder-zinc-500 focus:border-emerald-500/50 focus:ring-1 focus:ring-emerald-500/30" />
+          </div>
+          <div>
+            <label className="block text-xs font-bold text-zinc-400 uppercase tracking-wider mb-1">Parcelas</label>
+            <select id={formId + '-installments'} className="w-full h-11 px-3 rounded-lg bg-zinc-800/90 border border-zinc-600/50 text-zinc-100 focus:border-emerald-500/50 focus:ring-1 focus:ring-emerald-500/30" />
+          </div>
+        </div>
+        <input id={formId + '-email'} type="hidden" value={safeEmail} />
+        <select id={formId + '-doc-type'} className="hidden" defaultValue="CPF">
+          <option value="CPF">CPF</option>
+        </select>
+        <select id={formId + '-issuer'} className="hidden" />
+        <button type="submit" disabled={disabled} className="w-full py-4 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 font-bold rounded-2xl transition-all active:scale-95">
+          {disabled ? 'Processando...' : 'Pagar com cartão'}
+        </button>
+      </form>
+    );
+  };
+
+  useEffect(() => {
+    if (isPlansPageOpen) {
+      apiFetch('/api/packages').then(r => r.ok && r.json()).then(d => Array.isArray(d) && setPackages(d));
+      apiFetch('/api/payment/public-key').then(r => r.ok && r.json()).then(d => d?.publicKey && setMpPublicKey(d.publicKey));
+      setPaymentMethodTab('pix');
+    }
+  }, [isPlansPageOpen, apiFetch]);
+
+  const handlePayPix = async () => {
+    if (!selectedPackage || !user) return;
+    setPaymentProcessing(true);
+    setPaymentPixQr(null);
+    setError(null);
+    try {
+      const res = await apiFetch('/api/payment/create', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ package_id: selectedPackage.id, package_slug: selectedPackage.slug, payment_method: 'pix' })
+      });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        if (data.status === 'approved') {
+          fetchUser();
+          setPaymentResult({ success: true, message: 'Pagamento aprovado! Seus tokens foram creditados.' });
+          setPaymentView('confirmation');
+        } else if (data.qr_code) {
+          setPaymentPixQr({ qr_code: data.qr_code, qr_code_base64: data.qr_code_base64 });
+        } else {
+          setPaymentResult({ success: true, message: 'Pix em processamento. Aguardando confirmação.' });
+          setPaymentView('confirmation');
+        }
+      } else {
+        setPaymentResult({ success: false, message: data?.error || 'Falha ao criar pagamento' });
+        setPaymentView('confirmation');
+      }
+    } catch (e) {
+      setPaymentResult({ success: false, message: 'Falha ao processar. Tente novamente.' });
+      setPaymentView('confirmation');
+    } finally {
+      setPaymentProcessing(false);
+    }
+  };
+
+  const handlePayCard = async (cardData: { token: string; payment_method_id: string; issuer_id?: string; installments?: number; identificationType?: string; identificationNumber?: string }) => {
+    if (!selectedPackage || !user) return;
+    setPaymentProcessing(true);
+    setError(null);
+    try {
+      const res = await apiFetch('/api/payment/create', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          package_id: selectedPackage.id,
+          package_slug: selectedPackage.slug,
+          payment_method: 'card',
+          card_token: cardData.token,
+          payment_method_id: cardData.payment_method_id,
+          issuer_id: cardData.issuer_id,
+          installments: cardData.installments || 1,
+          payer_identification_type: cardData.identificationType,
+          payer_identification_number: cardData.identificationNumber
+        })
+      });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        if (data.status === 'approved' || data.wallet_updated) {
+          fetchUser();
+          setPaymentResult({ success: true, message: 'Pagamento aprovado! Seus tokens foram creditados.' });
+          setPaymentView('confirmation');
+        } else {
+          setPaymentResult({ success: true, message: data?.error || 'Pagamento em processamento.' });
+          setPaymentView('confirmation');
+        }
+      } else {
+        setPaymentResult({ success: false, message: data?.error || 'Falha no pagamento' });
+        setPaymentView('confirmation');
+      }
+    } catch (e) {
+      setPaymentResult({ success: false, message: 'Falha ao processar.' });
+      setPaymentView('confirmation');
+    } finally {
+      setPaymentProcessing(false);
+    }
+  };
+
+  const PlansPage = () => (
     <AnimatePresence>
-      {showTopUp && (
-        <div className="fixed inset-0 z-[10000] flex items-center justify-center p-4">
-          <motion.div 
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            onClick={() => setShowTopUp(false)}
-            className="absolute inset-0 bg-black/80 backdrop-blur-sm"
-          />
-          <motion.div 
-            initial={{ opacity: 0, scale: 0.95, y: 20 }}
-            animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 0.95, y: 20 }}
-            className="relative w-full max-w-lg bg-zinc-900 border border-white/10 rounded-[2.5rem] overflow-hidden shadow-2xl"
-          >
-            <div className="p-8 space-y-8">
-              <div className="flex justify-between items-start">
-                <div className="space-y-1">
-                  <h2 className="text-3xl font-bold tracking-tight">Adicionar Créditos</h2>
-                  <p className="text-zinc-400">Escolha um pacote para continuar criando.</p>
-                </div>
-                <button 
-                  onClick={() => setShowTopUp(false)}
-                  className="p-2 hover:bg-white/5 rounded-full transition-colors"
-                >
-                  <X className="w-6 h-6 text-zinc-500" />
-                </button>
+      {isPlansPageOpen && (
+        <motion.div
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          className="fixed inset-0 z-[200] flex flex-col bg-[#050505]"
+        >
+          <nav className="border-b border-white/5 bg-black/50 backdrop-blur-md px-6 h-16 flex items-center justify-between shrink-0">
+            <div className="flex items-center gap-3">
+              <div className="w-9 h-9 bg-gradient-to-tr from-blue-500 to-purple-600 rounded-xl flex items-center justify-center">
+                <Zap className="w-4 h-4" />
               </div>
-
-              <div className="grid grid-cols-1 gap-4">
-                {[
-                  { id: 'basic', name: 'Básico', tokens: 600, price: 29.90, popular: false },
-                  { id: 'pro', name: 'Profissional', tokens: 2000, price: 79.90, popular: true },
-                  { id: 'ultra', name: 'Ultra', tokens: 6000, price: 199.90, popular: false },
-                ].map((plan) => (
-                  <button 
-                    key={plan.id}
-                    onClick={async () => {
-                      try {
-                        const res = await apiFetch('/api/wallet/topup', {
-                          method: 'POST',
-                          headers: { 'Content-Type': 'application/json' },
-                          body: JSON.stringify({ tokens: plan.tokens, amount: plan.price })
-                        });
-                        if (res.ok) {
-                          fetchUser();
-                          setShowTopUp(false);
-                        }
-                      } catch (e) {
-                        console.error('Recarga:', e);
-                      }
-                    }}
-                    className={`relative p-6 rounded-3xl border-2 transition-all text-left group hover:border-blue-500/50 ${
-                      plan.popular ? 'border-blue-500 bg-blue-500/5' : 'border-white/5 bg-white/5 hover:border-white/20'
-                    }`}
-                  >
-                    {plan.popular && (
-                      <div className="absolute top-4 right-4 px-3 py-1 bg-blue-500 text-[10px] font-bold uppercase tracking-widest rounded-full">
-                        Mais Popular
-                      </div>
-                    )}
-                    <div className="flex justify-between items-end">
-                      <div className="space-y-1">
-                        <p className="text-sm font-bold text-zinc-500 uppercase tracking-widest">{plan.name}</p>
-                        <p className="text-2xl font-bold">{plan.tokens} Tokens</p>
-                      </div>
-                      <div className="text-right">
-                        <p className="text-sm text-zinc-500">R$</p>
-                        <p className="text-3xl font-light">{plan.price.toFixed(2)}</p>
-                      </div>
-                    </div>
-                  </button>
-                ))}
-              </div>
-
-              <div className="space-y-4">
-                <div className="flex items-center gap-3 p-4 rounded-2xl bg-zinc-800/50 border border-white/5">
-                  <div className="w-10 h-10 rounded-xl bg-blue-500/20 flex items-center justify-center">
-                    <LucideIcons.CreditCard className="w-5 h-5 text-blue-400" />
-                  </div>
-                  <div className="flex-1">
-                    <p className="text-sm font-bold">Pagamento Seguro</p>
-                    <p className="text-xs text-zinc-500">Processado via Mercado Pago (Pix ou Cartão)</p>
-                  </div>
-                </div>
-                
-                <button
-                  className="w-full py-4 bg-white text-black font-bold rounded-2xl hover:bg-zinc-200 transition-all active:scale-95"
-                  title="Ao integrar Mercado Pago: após pagamento aprovado, chamar fetchUser() para atualizar saldo em tempo real"
-                >
-                  Pagar com Mercado Pago
-                </button>
+              <div className="flex items-center gap-3 text-blue-400">
+                <CreditCard className="w-5 h-5" />
+                <h3 className="text-lg font-bold">Planos</h3>
               </div>
             </div>
-          </motion.div>
-        </div>
+            <button
+              onClick={() => { setIsPlansPageOpen(false); clearCart(); }}
+              className="flex items-center gap-2 px-4 py-2 rounded-xl bg-white/5 border border-white/10 text-zinc-400 hover:text-white hover:bg-white/10 transition-all text-sm font-medium"
+            >
+              <ArrowRight className="w-4 h-4 rotate-180" />
+              Sair
+            </button>
+          </nav>
+
+          <div className="flex-1 overflow-y-auto p-8 max-w-6xl mx-auto w-full custom-scrollbar">
+            <div className="space-y-8">
+              <div>
+                <h2 className="text-3xl font-bold tracking-tight mb-2">
+                  {paymentView === 'packages' ? 'Escolha seu pacote' : 'Confirmar pagamento'}
+                </h2>
+                <p className="text-zinc-400">
+                  {paymentView === 'packages' ? 'Mais tokens, mais designs. Pagamento seguro via Mercado Pago.' : 'Finalize o pagamento para receber seus tokens.'}
+                </p>
+              </div>
+
+              {paymentView === 'confirmation' ? (
+                <div className="max-w-md mx-auto py-12 text-center space-y-6">
+                  <motion.div
+                    initial={{ scale: 0.8, opacity: 0 }}
+                    animate={{ scale: 1, opacity: 1 }}
+                    className={`w-24 h-24 mx-auto rounded-full flex items-center justify-center ${paymentResult?.success !== false ? 'bg-emerald-500/20' : 'bg-red-500/20'}`}
+                  >
+                    {paymentResult?.success !== false ? (
+                      <CheckCircle2 className="w-12 h-12 text-emerald-500" />
+                    ) : (
+                      <XCircle className="w-12 h-12 text-red-500" />
+                    )}
+                  </motion.div>
+                  <div>
+                    <h3 className={`text-2xl font-bold mb-2 ${paymentResult?.success !== false ? 'text-emerald-400' : 'text-red-400'}`}>
+                      {paymentResult?.success !== false ? 'Pagamento realizado!' : 'Falha no pagamento'}
+                    </h3>
+                    <p className="text-zinc-400">
+                      {paymentResult?.message || (paymentResult?.success !== false ? 'Seus tokens foram creditados com sucesso.' : 'Ocorreu um erro ao processar o pagamento.')}
+                    </p>
+                  </div>
+                  <button
+                    onClick={() => { setIsPlansPageOpen(false); clearCart(); }}
+                    className="inline-flex items-center gap-2 px-8 py-4 bg-emerald-600 hover:bg-emerald-500 font-bold rounded-2xl transition-all active:scale-95"
+                  >
+                    <Home className="w-5 h-5" />
+                    Ir para início
+                  </button>
+                </div>
+              ) : paymentView === 'packages' ? (
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+                  {(packages.length ? packages : [
+                    { id: '1', name: 'Standard', slug: 'standard', price_brl: 29.9, tokens_included: 3000, features: ['3.000 tokens', '~6 designs'], is_popular: false },
+                    { id: '2', name: 'Premium', slug: 'premium', price_brl: 59.9, tokens_included: 8000, features: ['8.000 tokens', '~16 designs', 'Melhor custo/token'], is_popular: true },
+                    { id: '3', name: 'Ultimate', slug: 'ultimate', price_brl: 99.9, tokens_included: 15000, features: ['15.000 tokens', '~30 designs'], is_popular: false },
+                  ]).map((pkg) => (
+                    <button
+                      key={pkg.id}
+                      onClick={() => { 
+                        if (!user) { setError('Faça login para comprar pacotes.'); return; }
+                        setSelectedPackage(pkg); setPaymentView('checkout'); setPaymentPixQr(null); 
+                      }}
+                      className={`relative p-6 rounded-3xl border-2 text-left transition-all hover:scale-[1.02] ${
+                        pkg.is_popular 
+                          ? 'border-emerald-500/60 bg-gradient-to-b from-emerald-500/10 to-transparent shadow-lg shadow-emerald-500/10' 
+                          : 'border-white/10 bg-white/5 hover:border-white/20'
+                      }`}
+                    >
+                      {pkg.is_popular && (
+                        <div className="absolute -top-2 left-1/2 -translate-x-1/2 px-3 py-1 bg-emerald-500 text-[10px] font-bold uppercase tracking-widest rounded-full text-black">
+                          Mais Popular
+                        </div>
+                      )}
+                      <p className="text-sm font-bold text-zinc-500 uppercase tracking-widest mb-2">{pkg.name}</p>
+                      <div className="border-b border-white/10 pb-4 mb-4">
+                        <span className="text-4xl font-bold">R$ {(pkg.price_brl ?? 0).toFixed(2).replace('.', ',')}</span>
+                      </div>
+                      <ul className="space-y-2 text-sm text-zinc-300">
+                        {(Array.isArray(pkg.features) ? pkg.features : []).map((f: string, i: number) => (
+                          <li key={i} className="flex items-center gap-2">
+                            <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
+                            {f}
+                          </li>
+                        ))}
+                      </ul>
+                      <div className="mt-6 py-3 px-4 rounded-xl bg-white/5 text-center font-bold text-sm">
+                        Começar agora
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <div className="space-y-6">
+                  <div className="p-6 rounded-2xl bg-white/5 border border-white/10">
+                    <div className="flex justify-between items-center mb-4">
+                      <div>
+                        <p className="text-lg font-bold">{selectedPackage?.name}</p>
+                        <p className="text-2xl font-bold text-emerald-400">{selectedPackage?.tokens_included?.toLocaleString()} tokens</p>
+                      </div>
+                      <p className="text-2xl font-bold">R$ {(selectedPackage?.price_brl ?? 0).toFixed(2).replace('.', ',')}</p>
+                    </div>
+                    <button
+                      onClick={() => { clearCart(); }}
+                      className="text-sm text-zinc-500 hover:text-white"
+                    >
+                      ← Trocar pacote
+                    </button>
+                  </div>
+
+                  {paymentPixQr ? (
+                    <div className="p-6 rounded-2xl bg-white/5 border border-white/10 text-center space-y-4">
+                      <p className="font-bold">Escaneie o QR Code ou copie o código Pix</p>
+                      {paymentPixQr.qr_code_base64 && (
+                        <img src={`data:image/png;base64,${paymentPixQr.qr_code_base64}`} alt="Pix QR" className="mx-auto w-48 h-48" />
+                      )}
+                      <p className="text-xs text-zinc-500 font-mono break-all">{paymentPixQr.qr_code}</p>
+                      <p className="text-sm text-zinc-400">Após o pagamento, seus tokens serão creditados automaticamente.</p>
+                      <button onClick={() => { fetchUser(); setPaymentPixQr(null); }} className="text-sm text-emerald-400 hover:underline">
+                        Já paguei, atualizar
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="space-y-4">
+                      {error && (
+                        <div className="p-4 rounded-2xl bg-red-500/10 border border-red-500/20 text-red-400 text-sm flex items-center justify-between">
+                          <span>{error}</span>
+                          <button onClick={() => setError(null)} className="p-1 hover:bg-red-500/20 rounded">
+                            <X className="w-4 h-4" />
+                          </button>
+                        </div>
+                      )}
+                      <div className="flex items-center gap-3 p-4 rounded-2xl bg-zinc-800/50 border border-white/5">
+                        <LucideIcons.CreditCard className="w-10 h-10 text-emerald-400" />
+                        <div>
+                          <p className="font-bold">Pagamento Seguro</p>
+                          <p className="text-xs text-zinc-500">Processado via Mercado Pago (Pix ou Cartão)</p>
+                        </div>
+                      </div>
+                      <div className="flex gap-2 p-1 rounded-xl bg-white/5 border border-white/5">
+                        <button
+                          onClick={() => { setPaymentMethodTab('pix'); setError(null); }}
+                          className={`flex-1 py-2.5 rounded-lg font-bold text-sm transition-all ${paymentMethodTab === 'pix' ? 'bg-emerald-600 text-white' : 'text-zinc-400 hover:text-white'}`}
+                        >
+                          Pix
+                        </button>
+                        <button
+                          onClick={() => { setPaymentMethodTab('card'); setError(null); }}
+                          className={`flex-1 py-2.5 rounded-lg font-bold text-sm transition-all ${paymentMethodTab === 'card' ? 'bg-emerald-600 text-white' : 'text-zinc-400 hover:text-white'}`}
+                        >
+                          Cartão
+                        </button>
+                      </div>
+                      {paymentMethodTab === 'pix' ? (
+                        <button
+                          onClick={handlePayPix}
+                          disabled={paymentProcessing}
+                          className="w-full py-4 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 font-bold rounded-2xl transition-all active:scale-95"
+                        >
+                          {paymentProcessing ? 'Processando...' : 'Pagar com Pix'}
+                        </button>
+                      ) : (
+                        <CardPaymentForm
+                          publicKey={mpPublicKey}
+                          amount={Number(selectedPackage?.price_brl ?? 0).toFixed(2)}
+                          userEmail={user?.email ?? ''}
+                          onSuccess={handlePayCard}
+                          onValidationError={(msg) => setError(msg)}
+                          disabled={paymentProcessing}
+                        />
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        </motion.div>
       )}
     </AnimatePresence>
   );
@@ -1876,14 +2220,14 @@ export default function App() {
         setError("Saldo insuficiente. Recarregue para continuar.");
         setIsAnalyzing(false);
         setIsPreparingAnalysis(false);
-        setShowTopUp(true);
+        setIsPlansPageOpen(true);
         return;
       }
       if (tokensBal < 500) {
         setError("Tokens insuficientes. Recarregue para continuar.");
         setIsAnalyzing(false);
         setIsPreparingAnalysis(false);
-        setShowTopUp(true);
+        setIsPlansPageOpen(true);
         return;
       }
     }
@@ -2566,7 +2910,7 @@ ICON POLICY:
                 <button
                   onClick={() => {
                     setIsSidebarOpen(false);
-                    setShowTopUp(true);
+                    setIsPlansPageOpen(true);
                   }}
                   className="flex items-center gap-3 px-4 py-3 rounded-xl hover:bg-white/5 text-zinc-400 hover:text-white transition-all text-left"
                 >
@@ -3203,6 +3547,9 @@ ICON POLICY:
           </div>
         )}
       </AnimatePresence>
+
+      {/* Plans Page - Fullscreen */}
+      <PlansPage />
 
       {/* History Page - Fullscreen */}
       <AnimatePresence>
