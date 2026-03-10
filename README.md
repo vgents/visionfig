@@ -18,3 +18,4 @@ View your app in AI Studio: https://ai.studio/apps/c7cae823-367b-44e1-94e7-6434b
 2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
 3. Run the app:
    `npm run dev`
+# visionfig
