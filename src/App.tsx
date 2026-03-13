@@ -592,6 +592,9 @@ export default function App() {
   const [paymentProcessing, setPaymentProcessing] = useState(false);
   const [paymentMethodTab, setPaymentMethodTab] = useState<'pix' | 'card'>('pix');
   const [mpPublicKey, setMpPublicKey] = useState<string | null>(null);
+  const [pixPaymentId, setPixPaymentId] = useState<string | null>(null);
+  const [pixPollingStatus, setPixPollingStatus] = useState<'waiting' | 'confirmed' | 'error'>('waiting');
+  const [customAmount, setCustomAmount] = useState<string>('');
   const [adminUsers, setAdminUsers] = useState<any[]>([]);
   const [copySuccess, setCopySuccess] = useState<string | null>(null);
   const [rating, setRating] = useState<number | null>(null);
@@ -920,6 +923,13 @@ export default function App() {
       console.error("Failed to fetch admin users", err);
     }
   };
+
+  // Atualiza tabela de usuários sempre que entrar na aba
+  useEffect(() => {
+    if (isAdminDashboardOpen && adminTab === 'users') {
+      fetchAdminUsers();
+    }
+  }, [isAdminDashboardOpen, adminTab]);
 
   const saveAiEngine = async (engine: any) => {
     try {
@@ -1444,6 +1454,14 @@ export default function App() {
         setUseApiForUsage(false);
         return;
       }
+      if (res.ok && userData === null) {
+        setUser(null);
+        setProfile(null);
+        setUsage(null);
+        setWallet(null);
+        setUseApiForUsage(false);
+        return;
+      }
       if (res.ok) {
         setUser(userData);
         if (userData.profile) setProfile(userData.profile);
@@ -1843,12 +1861,17 @@ export default function App() {
     if (!selectedPackage || !user) return;
     setPaymentProcessing(true);
     setPaymentPixQr(null);
+    setPixPaymentId(null);
+    setPixPollingStatus('waiting');
     setError(null);
     try {
       const res = await apiFetch('/api/payment/create', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ package_id: selectedPackage.id, package_slug: selectedPackage.slug, payment_method: 'pix' })
+        body: JSON.stringify((selectedPackage.id === 'custom' || selectedPackage.slug === 'custom')
+          ? { custom_amount: selectedPackage.price_brl, payment_method: 'pix' }
+          : { package_id: selectedPackage.id, package_slug: selectedPackage.slug, payment_method: 'pix' }
+        )
       });
       const data = await res.json();
       if (res.ok && data.success) {
@@ -1858,6 +1881,7 @@ export default function App() {
           setPaymentView('confirmation');
         } else if (data.qr_code) {
           setPaymentPixQr({ qr_code: data.qr_code, qr_code_base64: data.qr_code_base64 });
+          setPixPaymentId(String(data.payment_id));
         } else {
           setPaymentResult({ success: true, message: 'Pix em processamento. Aguardando confirmação.' });
           setPaymentView('confirmation');
@@ -1874,6 +1898,31 @@ export default function App() {
     }
   };
 
+  // Polling automático do PIX: verifica a cada 5s enquanto QR code estiver visível
+  useEffect(() => {
+    if (!pixPaymentId || !paymentPixQr) return;
+    let active = true;
+    const poll = async () => {
+      try {
+        const res = await apiFetch(`/api/payment/status/${pixPaymentId}`);
+        if (!res.ok || !active) return;
+        const data = await res.json();
+        if (data.status === 'approved') {
+          active = false;
+          setPixPollingStatus('confirmed');
+          setPaymentPixQr(null);
+          setPixPaymentId(null);
+          fetchUser();
+          setPaymentResult({ success: true, message: 'Pix confirmado! Seus tokens foram creditados.' });
+          setPaymentView('confirmation');
+        }
+      } catch (_) {}
+    };
+    poll();
+    const interval = setInterval(poll, 5000);
+    return () => { active = false; clearInterval(interval); };
+  }, [pixPaymentId, paymentPixQr]);
+
   const handlePayCard = async (cardData: { token: string; payment_method_id: string; issuer_id?: string; installments?: number; identificationType?: string; identificationNumber?: string }) => {
     if (!selectedPackage || !user) return;
     setPaymentProcessing(true);
@@ -1883,8 +1932,9 @@ export default function App() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          package_id: selectedPackage.id,
-          package_slug: selectedPackage.slug,
+          ...((selectedPackage.id === 'custom' || selectedPackage.slug === 'custom')
+            ? { custom_amount: selectedPackage.price_brl }
+            : { package_id: selectedPackage.id, package_slug: selectedPackage.slug }),
           payment_method: 'card',
           card_token: cardData.token,
           payment_method_id: cardData.payment_method_id,
@@ -1901,7 +1951,7 @@ export default function App() {
           setPaymentResult({ success: true, message: 'Pagamento aprovado! Seus tokens foram creditados.' });
           setPaymentView('confirmation');
         } else {
-          setPaymentResult({ success: true, message: data?.error || 'Pagamento em processamento.' });
+          setPaymentResult({ success: true, message: 'Pagamento em processamento. Seus tokens serão creditados em breve.' });
           setPaymentView('confirmation');
         }
       } else {
@@ -1985,7 +2035,7 @@ export default function App() {
                   </button>
                 </div>
               ) : paymentView === 'packages' ? (
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
                   {(packages.length ? packages : [
                     { id: '1', name: 'Standard', slug: 'standard', price_brl: 29.9, tokens_included: 3000, features: ['3.000 tokens', '~6 designs'], is_popular: false },
                     { id: '2', name: 'Premium', slug: 'premium', price_brl: 59.9, tokens_included: 8000, features: ['8.000 tokens', '~16 designs', 'Melhor custo/token'], is_popular: true },
@@ -1993,13 +2043,13 @@ export default function App() {
                   ]).map((pkg) => (
                     <button
                       key={pkg.id}
-                      onClick={() => { 
+                      onClick={() => {
                         if (!user) { setError('Faça login para comprar pacotes.'); return; }
-                        setSelectedPackage(pkg); setPaymentView('checkout'); setPaymentPixQr(null); 
+                        setSelectedPackage(pkg); setPaymentView('checkout'); setPaymentPixQr(null);
                       }}
                       className={`relative p-6 rounded-3xl border-2 text-left transition-all hover:scale-[1.02] ${
-                        pkg.is_popular 
-                          ? 'border-emerald-500/60 bg-gradient-to-b from-emerald-500/10 to-transparent shadow-lg shadow-emerald-500/10' 
+                        pkg.is_popular
+                          ? 'border-emerald-500/60 bg-gradient-to-b from-emerald-500/10 to-transparent shadow-lg shadow-emerald-500/10'
                           : 'border-white/10 bg-white/5 hover:border-white/20'
                       }`}
                     >
@@ -2025,6 +2075,58 @@ export default function App() {
                       </div>
                     </button>
                   ))}
+
+                  {/* Plano Personalizado */}
+                  <div className="relative p-6 rounded-3xl border-2 border-dashed border-white/20 bg-white/5 flex flex-col">
+                    <p className="text-sm font-bold text-zinc-500 uppercase tracking-widest mb-2">Personalizado</p>
+                    <p className="text-xs text-zinc-500 mb-4">Escolha o valor que quiser (mín. R$ 5,00)</p>
+                    <div className="flex items-center gap-2 mb-3">
+                      <span className="text-zinc-400 font-bold text-lg">R$</span>
+                      <input
+                        type="number"
+                        min={5}
+                        step={1}
+                        placeholder="0,00"
+                        value={customAmount}
+                        onChange={(e) => setCustomAmount(e.target.value)}
+                        onClick={(e) => e.stopPropagation()}
+                        className="flex-1 bg-transparent border-b border-white/20 focus:border-emerald-500 outline-none text-2xl font-bold py-1 text-white placeholder-zinc-600 transition-colors"
+                      />
+                    </div>
+                    {customAmount && Number(customAmount) >= 5 ? (
+                      <div className="flex items-center gap-2 mb-4 text-emerald-400 text-sm font-semibold">
+                        <CheckCircle2 className="w-4 h-4 shrink-0" />
+                        {Math.floor(Number(customAmount) * 100).toLocaleString('pt-BR')} tokens
+                      </div>
+                    ) : (
+                      <div className="mb-4 text-zinc-600 text-sm">
+                        Digite um valor para ver os tokens
+                      </div>
+                    )}
+                    <div className="mt-auto">
+                      <button
+                        disabled={!customAmount || Number(customAmount) < 5}
+                        onClick={() => {
+                          if (!user) { setError('Faça login para comprar pacotes.'); return; }
+                          const amt = Math.round(Number(customAmount) * 100) / 100;
+                          setSelectedPackage({
+                            id: 'custom',
+                            name: 'Personalizado',
+                            slug: 'custom',
+                            price_brl: amt,
+                            tokens_included: Math.floor(amt * 100),
+                            features: [`${Math.floor(amt * 100).toLocaleString('pt-BR')} tokens`],
+                            is_popular: false,
+                          });
+                          setPaymentView('checkout');
+                          setPaymentPixQr(null);
+                        }}
+                        className="w-full py-3 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:bg-white/10 disabled:text-zinc-600 disabled:cursor-not-allowed text-center font-bold text-sm transition-all"
+                      >
+                        Continuar
+                      </button>
+                    </div>
+                  </div>
                 </div>
               ) : (
                 <div className="space-y-6">
@@ -2050,11 +2152,17 @@ export default function App() {
                       {paymentPixQr.qr_code_base64 && (
                         <img src={`data:image/png;base64,${paymentPixQr.qr_code_base64}`} alt="Pix QR" className="mx-auto w-48 h-48" />
                       )}
-                      <p className="text-xs text-zinc-500 font-mono break-all">{paymentPixQr.qr_code}</p>
-                      <p className="text-sm text-zinc-400">Após o pagamento, seus tokens serão creditados automaticamente.</p>
-                      <button onClick={() => { fetchUser(); setPaymentPixQr(null); }} className="text-sm text-emerald-400 hover:underline">
-                        Já paguei, atualizar
+                      <button
+                        onClick={() => navigator.clipboard.writeText(paymentPixQr.qr_code).then(() => setCopySuccess('Código copiado!'))}
+                        className="w-full px-3 py-2 rounded-lg bg-zinc-800 border border-zinc-700 text-xs text-zinc-400 font-mono break-all text-left hover:bg-zinc-700 transition-colors"
+                      >
+                        {paymentPixQr.qr_code}
                       </button>
+                      <div className="flex items-center justify-center gap-2 text-sm text-zinc-400">
+                        <div className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+                        Aguardando confirmação do pagamento...
+                      </div>
+                      <p className="text-xs text-zinc-500">Seus tokens serão creditados automaticamente assim que o Pix for confirmado.</p>
                     </div>
                   ) : (
                     <div className="space-y-4">
@@ -3703,10 +3811,7 @@ ICON POLICY:
                     Dashboard
                   </button>
                   <button 
-                    onClick={() => {
-                      setAdminTab('users');
-                      fetchAdminUsers();
-                    }}
+                    onClick={() => setAdminTab('users')}
                     className={`px-5 py-2.5 rounded-xl text-sm font-bold transition-all flex items-center gap-2 ${adminTab === 'users' ? 'bg-purple-500/20 text-purple-400 border border-purple-500/30' : 'text-zinc-500 hover:text-zinc-300 hover:bg-white/5'}`}
                   >
                     <LucideIcons.Users className="w-4 h-4" />
@@ -3737,7 +3842,7 @@ ICON POLICY:
                         <p className="text-3xl font-bold">{adminUsers.length}</p>
                       </div>
                       <div className="p-6 rounded-2xl bg-white/5 border border-white/10">
-                        <p className="text-xs font-bold text-zinc-500 uppercase tracking-widest mb-1">Receita Fictícia Total</p>
+                        <p className="text-xs font-bold text-zinc-500 uppercase tracking-widest mb-1">Total Cobrado</p>
                         <p className="text-3xl font-bold text-emerald-400">
                           {new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(
                             adminUsers.reduce((acc, u) => acc + (u.total_charged || 0), 0)
@@ -3748,7 +3853,7 @@ ICON POLICY:
                         <p className="text-xs font-bold text-zinc-500 uppercase tracking-widest mb-1">Lucro Operacional</p>
                         <p className="text-3xl font-bold text-purple-400">
                           {new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(
-                            adminUsers.reduce((acc, u) => acc + ((u.total_charged || 0) - (u.total_real_cost || 0)), 0)
+                            adminUsers.reduce((acc, u) => acc + (u.profit ?? (u.total_charged || 0) - (u.total_real_cost || 0) - (u.mp_fee || 0)), 0)
                           )}
                         </p>
                       </div>
@@ -3789,6 +3894,7 @@ ICON POLICY:
                             <th className="px-6 py-4 text-xs font-bold text-zinc-500 uppercase tracking-widest">Designs</th>
                             <th className="px-6 py-4 text-xs font-bold text-zinc-500 uppercase tracking-widest">Custo Real</th>
                             <th className="px-6 py-4 text-xs font-bold text-zinc-500 uppercase tracking-widest">Cobrado</th>
+                            <th className="px-6 py-4 text-xs font-bold text-zinc-500 uppercase tracking-widest">Custo MP</th>
                             <th className="px-6 py-4 text-xs font-bold text-zinc-500 uppercase tracking-widest">Lucro</th>
                             <th className="px-6 py-4 text-xs font-bold text-zinc-500 uppercase tracking-widest">Ações</th>
                           </tr>
@@ -3849,8 +3955,13 @@ ICON POLICY:
                                   </span>
                                 </td>
                                 <td className="px-6 py-4">
+                                  <span className="text-sm font-mono text-amber-400/80" title="R$ 0,50 por transação">
+                                    {new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(u.mp_fee ?? 0)}
+                                  </span>
+                                </td>
+                                <td className="px-6 py-4">
                                   <span className="text-sm font-bold font-mono text-purple-400">
-                                    {new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format((u.total_charged || 0) - (u.total_real_cost || 0))}
+                                    {new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(u.profit ?? (u.total_charged || 0) - (u.total_real_cost || 0) - (u.mp_fee || 0))}
                                   </span>
                                 </td>
                                 <td className="px-6 py-4">
