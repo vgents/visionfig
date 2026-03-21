@@ -69,7 +69,7 @@ async function fetchMpPayment(paymentId: string | number): Promise<any> {
 /** Tokens por real para plano personalizado (100 tokens/R$1) */
 const TOKENS_PER_BRL = 100;
 /** Valor mínimo para plano personalizado (R$) */
-const CUSTOM_MIN_BRL = 5;
+const CUSTOM_MIN_BRL = 1;
 
 // ─── routes ───────────────────────────────────────────────────────────────────
 
@@ -77,6 +77,42 @@ const CUSTOM_MIN_BRL = 5;
 router.get("/public-key", (_req, res) => {
   const key = process.env.MERCADOPAGO_PUBLIC_KEY || "";
   res.json({ publicKey: key || null });
+});
+
+// POST /api/payment/cancel — cancela pagamento PIX pendente (payment_id no body ou query)
+router.post("/cancel", requireAuth, async (req, res) => {
+  const paymentId = String(req.body?.payment_id ?? req.query?.payment_id ?? "").trim();
+  if (!paymentId) return res.status(400).json({ error: "payment_id é obrigatório" });
+  const accessToken = process.env.MERCADOPAGO_ACCESS_TOKEN;
+  if (!accessToken) return res.status(500).json({ error: "Mercado Pago não configurado" });
+
+  try {
+    const payment = await fetchMpPayment(paymentId);
+    if (payment.status === "approved") {
+      return res.status(400).json({ error: "Pagamento já foi aprovado e não pode ser cancelado." });
+    }
+    if (payment.status === "cancelled" || payment.status === "rejected") {
+      return res.json({ success: true, status: "cancelled", message: "Pagamento já estava cancelado." });
+    }
+
+    const cancelRes = await fetch(`https://api.mercadopago.com/v1/payments/${paymentId}`, {
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify({ status: "cancelled" }),
+    });
+
+    if (!cancelRes.ok) {
+      const errData = await cancelRes.json().catch(() => ({}));
+      return res.status(400).json({ error: errData.message || "Falha ao cancelar pagamento" });
+    }
+    res.json({ success: true, status: "cancelled" });
+  } catch (e: any) {
+    console.error("[Payment Cancel]", e.message);
+    res.status(500).json({ error: "Falha ao cancelar pagamento" });
+  }
 });
 
 // GET /api/payment/status/:paymentId  — polling para PIX pendente
@@ -183,6 +219,8 @@ router.post("/create", requireAuth, async (req, res) => {
 
   if (payment_method === "pix") {
     body.payment_method_id = "pix";
+    // QR code expira em 3 minutos
+    body.date_of_expiration = new Date(Date.now() + 3 * 60 * 1000).toISOString();
   } else if (payment_method === "card" && card_token) {
     body.payment_method_id = payment_method_id;
     body.token             = card_token;

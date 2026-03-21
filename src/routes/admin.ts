@@ -129,7 +129,7 @@ router.get("/dashboard", requireAdmin, async (req, res) => {
   }
 });
 
-// POST /api/admin/global-key
+// POST /api/admin/global-key — grava GEMINI_API_KEY em app_secrets (Supabase). Usada por todos os usuários.
 router.post("/global-key", requireAdmin, async (req, res) => {
   const supabase = getSupabaseAdmin();
   if (!supabase) return res.status(500).json({ error: "Supabase não configurado" });
@@ -247,7 +247,7 @@ router.get("/users", requireAdmin, async (_req, res) => {
   try {
     const { data: rows } = await supabase
       .from("users")
-      .select(`id, email, name, role, last_login_at, wallets(balance, tokens_balance, tokens_used), user_usage(designs_generated, monthly_limit, total_credits)`)
+      .select(`id, email, name, role, picture, last_login_at, created_at, wallets(balance, tokens_balance, tokens_used), user_usage(designs_generated, monthly_limit, total_credits)`)
       .order("last_login_at", { ascending: false });
 
     // Cobrado e custo MP vêm das transações do Supabase (pagamentos Mercado Pago)
@@ -286,7 +286,8 @@ router.get("/users", requireAdmin, async (_req, res) => {
         } catch (_) {}
       }
       return {
-        id: r.id, email: r.email, name: r.name, role: r.role,
+        id: r.id, email: r.email, name: r.name, role: r.role, picture: r.picture,
+        last_login_at: r.last_login_at, created_at: r.created_at,
         balance: Number(w?.balance ?? 0),
         tokens_balance: Math.floor(Number(w?.tokens_balance ?? 0)),
         tokens_used: totalTokensUsed,

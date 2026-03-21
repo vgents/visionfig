@@ -13,23 +13,25 @@ router.get("/", async (_req, res) => {
       .prepare("SELECT * FROM ai_engines ORDER BY priority DESC")
       .all() as any[];
 
-    let globalGemini = (
-      db.prepare("SELECT value FROM app_config WHERE key = ?").get("global_gemini_api_key") as any
-    )?.value;
-
-    if (!globalGemini?.trim()) {
-      const supabase = getSupabaseAdmin();
-      if (supabase) {
-        const { data: row } = await supabase
-          .from("app_secrets")
-          .select("value")
-          .eq("key", "GEMINI_API_KEY")
-          .maybeSingle();
-        globalGemini = row?.value;
-      }
+    // app_secrets (Supabase) é a fonte primária — chave configurada pelo admin, usada por todos os usuários
+    let globalGemini: string | undefined;
+    const supabase = getSupabaseAdmin();
+    if (supabase) {
+      const { data: row } = await supabase
+        .from("app_secrets")
+        .select("value")
+        .eq("key", "GEMINI_API_KEY")
+        .maybeSingle();
+      globalGemini = row?.value?.trim();
+    }
+    if (!globalGemini) {
+      globalGemini = (db.prepare("SELECT value FROM app_config WHERE key = ?").get("global_gemini_api_key") as any)?.value?.trim();
+    }
+    if (!globalGemini) {
+      globalGemini = (process.env.GEMINI_API_KEY || "").trim() || undefined;
     }
 
-    if (globalGemini?.trim()) {
+    if (globalGemini) {
       for (const e of engines) {
         if (e.name === "Nano Bananas Gemini" && (!e.api_key || !String(e.api_key).trim())) {
           e.api_key = globalGemini;

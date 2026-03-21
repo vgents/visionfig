@@ -63,6 +63,7 @@ import {
 // --- Constants ---
 /** URL base da API (vazio = same origin). Use VITE_API_URL quando o frontend está em outro domínio (ex: Supabase). */
 const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/$/, '');
+const PENDING_PIX_KEY = 'visionfig_pending_pix_id';
 
 // --- Admin Components ---
 const AddTokensButton = ({ email, onSuccess, apiFetch }: { email: string; onSuccess: () => void; apiFetch: (url: string, opts?: any) => Promise<Response> }) => {
@@ -1568,10 +1569,20 @@ export default function App() {
 
   const handleLogin = async () => {
     setIsLoggingIn(true);
+    setError(null);
     try {
       const currentOrigin = window.location.origin;
       const res = await fetch(`${API_BASE}/api/auth/google/url?origin=${encodeURIComponent(currentOrigin)}`, { credentials: 'include' });
-      const { url } = await res.json();
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data?.detail || data?.error || "Login com Google não configurado. Verifique GOOGLE_CLIENT_ID e GOOGLE_CLIENT_SECRET no servidor.");
+        return;
+      }
+      const url = data?.url;
+      if (!url) {
+        setError("Resposta inválida do servidor.");
+        return;
+      }
       window.open(url, 'google_auth', 'width=600,height=700');
     } catch (err) {
       console.error("Failed to initiate login", err);
@@ -1854,8 +1865,17 @@ export default function App() {
       apiFetch('/api/packages').then(r => r.ok && r.json()).then(d => Array.isArray(d) && setPackages(d));
       apiFetch('/api/payment/public-key').then(r => r.ok && r.json()).then(d => d?.publicKey && setMpPublicKey(d.publicKey));
       setPaymentMethodTab('pix');
+      try {
+        const stored = localStorage.getItem(PENDING_PIX_KEY);
+        setPendingPixId(stored);
+      } catch (_) {}
     }
   }, [isPlansPageOpen, apiFetch]);
+
+  const [pendingPixId, setPendingPixId] = useState<string | null>(() => {
+    try { return localStorage.getItem(PENDING_PIX_KEY); } catch { return null; }
+  });
+  const [isCancellingPix, setIsCancellingPix] = useState(false);
 
   const handlePayPix = async () => {
     if (!selectedPackage || !user) return;
@@ -1876,12 +1896,16 @@ export default function App() {
       const data = await res.json();
       if (res.ok && data.success) {
         if (data.status === 'approved') {
+          try { localStorage.removeItem(PENDING_PIX_KEY); } catch (_) {}
+          setPendingPixId(null);
           fetchUser();
           setPaymentResult({ success: true, message: 'Pagamento aprovado! Seus tokens foram creditados.' });
           setPaymentView('confirmation');
         } else if (data.qr_code) {
           setPaymentPixQr({ qr_code: data.qr_code, qr_code_base64: data.qr_code_base64 });
           setPixPaymentId(String(data.payment_id));
+          try { localStorage.setItem(PENDING_PIX_KEY, String(data.payment_id)); } catch (_) {}
+          setPendingPixId(String(data.payment_id));
         } else {
           setPaymentResult({ success: true, message: 'Pix em processamento. Aguardando confirmação.' });
           setPaymentView('confirmation');
@@ -1898,6 +1922,33 @@ export default function App() {
     }
   };
 
+  const handleCancelPendingPix = async () => {
+    const id = pendingPixId || (typeof localStorage !== 'undefined' ? localStorage.getItem(PENDING_PIX_KEY) : null);
+    if (!id) return;
+    setIsCancellingPix(true);
+    setError(null);
+    try {
+      const res = await apiFetch('/api/payment/cancel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ payment_id: id })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success !== false) {
+        try { localStorage.removeItem(PENDING_PIX_KEY); } catch (_) {}
+        setPendingPixId(null);
+        setPixPaymentId(null);
+        setPaymentPixQr(null);
+      } else {
+        setError(data?.error || 'Não foi possível cancelar o pagamento.');
+      }
+    } catch (e) {
+      setError('Falha ao cancelar. Tente novamente.');
+    } finally {
+      setIsCancellingPix(false);
+    }
+  };
+
   // Polling automático do PIX: verifica a cada 5s enquanto QR code estiver visível
   useEffect(() => {
     if (!pixPaymentId || !paymentPixQr) return;
@@ -1909,6 +1960,8 @@ export default function App() {
         const data = await res.json();
         if (data.status === 'approved') {
           active = false;
+          try { localStorage.removeItem(PENDING_PIX_KEY); } catch (_) {}
+          setPendingPixId(null);
           setPixPollingStatus('confirmed');
           setPaymentPixQr(null);
           setPixPaymentId(null);
@@ -2077,23 +2130,23 @@ export default function App() {
                   ))}
 
                   {/* Plano Personalizado */}
-                  <div className="relative p-6 rounded-3xl border-2 border-dashed border-white/20 bg-white/5 flex flex-col">
+                  <div className="relative p-6 rounded-3xl border-2 border-dashed border-white/20 bg-white/5 flex flex-col min-w-0 overflow-hidden">
                     <p className="text-sm font-bold text-zinc-500 uppercase tracking-widest mb-2">Personalizado</p>
-                    <p className="text-xs text-zinc-500 mb-4">Escolha o valor que quiser (mín. R$ 5,00)</p>
-                    <div className="flex items-center gap-2 mb-3">
-                      <span className="text-zinc-400 font-bold text-lg">R$</span>
+                    <p className="text-xs text-zinc-500 mb-4">Escolha o valor que quiser (mín. R$ 1,00)</p>
+                    <div className="flex items-center gap-2 mb-3 min-w-0">
+                      <span className="text-zinc-400 font-bold text-lg shrink-0">R$</span>
                       <input
                         type="number"
-                        min={5}
-                        step={1}
+                        min={1}
+                        step={0.01}
                         placeholder="0,00"
                         value={customAmount}
                         onChange={(e) => setCustomAmount(e.target.value)}
                         onClick={(e) => e.stopPropagation()}
-                        className="flex-1 bg-transparent border-b border-white/20 focus:border-emerald-500 outline-none text-2xl font-bold py-1 text-white placeholder-zinc-600 transition-colors"
+                        className="flex-1 min-w-0 w-0 bg-transparent border-b border-white/20 focus:border-emerald-500 outline-none text-2xl font-bold py-1 text-white placeholder-zinc-600 transition-colors"
                       />
                     </div>
-                    {customAmount && Number(customAmount) >= 5 ? (
+                    {customAmount && Number(customAmount) >= 1 ? (
                       <div className="flex items-center gap-2 mb-4 text-emerald-400 text-sm font-semibold">
                         <CheckCircle2 className="w-4 h-4 shrink-0" />
                         {Math.floor(Number(customAmount) * 100).toLocaleString('pt-BR')} tokens
@@ -2105,7 +2158,7 @@ export default function App() {
                     )}
                     <div className="mt-auto">
                       <button
-                        disabled={!customAmount || Number(customAmount) < 5}
+                        disabled={!customAmount || Number(customAmount) < 1}
                         onClick={() => {
                           if (!user) { setError('Faça login para comprar pacotes.'); return; }
                           const amt = Math.round(Number(customAmount) * 100) / 100;
@@ -2163,9 +2216,30 @@ export default function App() {
                         Aguardando confirmação do pagamento...
                       </div>
                       <p className="text-xs text-zinc-500">Seus tokens serão creditados automaticamente assim que o Pix for confirmado.</p>
+                      <button
+                        onClick={handleCancelPendingPix}
+                        disabled={isCancellingPix}
+                        className="text-sm text-zinc-500 hover:text-amber-400 transition-colors"
+                      >
+                        {isCancellingPix ? 'Cancelando...' : 'Cancelar este pagamento e gerar novo QR'}
+                      </button>
                     </div>
                   ) : (
                     <div className="space-y-4">
+                      {(pendingPixId || (typeof localStorage !== 'undefined' && localStorage.getItem(PENDING_PIX_KEY))) && (
+                        <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/30">
+                          <p className="text-sm font-medium text-amber-200 mb-3">
+                            Existe um pagamento PIX que não foi processado. Deseja cancelar e iniciar um novo?
+                          </p>
+                          <button
+                            onClick={handleCancelPendingPix}
+                            disabled={isCancellingPix}
+                            className="px-4 py-2 bg-amber-600 hover:bg-amber-500 disabled:opacity-50 rounded-xl text-sm font-bold transition-all"
+                          >
+                            {isCancellingPix ? 'Cancelando...' : 'Cancelar pagamento e iniciar novo'}
+                          </button>
+                        </div>
+                      )}
                       {error && (
                         <div className="p-4 rounded-2xl bg-red-500/10 border border-red-500/20 text-red-400 text-sm flex items-center justify-between">
                           <span>{error}</span>
@@ -2198,8 +2272,9 @@ export default function App() {
                       {paymentMethodTab === 'pix' ? (
                         <button
                           onClick={handlePayPix}
-                          disabled={paymentProcessing}
+                          disabled={paymentProcessing || !!(pendingPixId || (typeof localStorage !== 'undefined' && localStorage.getItem(PENDING_PIX_KEY)))}
                           className="w-full py-4 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 font-bold rounded-2xl transition-all active:scale-95"
+                          title={pendingPixId ? 'Cancele o pagamento pendente antes de gerar um novo' : undefined}
                         >
                           {paymentProcessing ? 'Processando...' : 'Pagar com Pix'}
                         </button>
@@ -2770,21 +2845,23 @@ ICON POLICY:
             <div className="absolute top-[-10%] left-[-10%] w-[50%] h-[50%] bg-blue-600/20 blur-[120px] rounded-full" />
             <div className="absolute bottom-[-10%] right-[-10%] w-[50%] h-[50%] bg-purple-600/20 blur-[120px] rounded-full" />
             
+            {/* Branding no topo à esquerda */}
+            <div className="absolute top-6 left-6 z-20 flex items-center gap-3">
+              <div className="w-9 h-9 bg-gradient-to-tr from-blue-500 to-purple-600 rounded-xl flex items-center justify-center shadow-lg shadow-blue-500/20">
+                <Zap className="text-white w-4 h-4" />
+              </div>
+              <div>
+                <h1 className="text-lg font-bold text-white tracking-tight">Vision2Figma</h1>
+                <p className="text-[11px] text-zinc-500">Transform screenshots into structured Figma layouts using Google AI.</p>
+              </div>
+            </div>
+            
             <motion.div 
               initial={{ opacity: 0, y: 20 }}
               animate={{ opacity: 1, y: 0 }}
               className="z-10 text-center space-y-8 max-w-md p-8 rounded-3xl border border-white/10 bg-white/5 backdrop-blur-xl relative"
             >
               <div className="absolute top-4 right-4 text-[10px] text-zinc-600 font-mono">v{version}</div>
-              <div className="flex justify-center">
-                <div className="w-16 h-16 bg-gradient-to-tr from-blue-500 to-purple-600 rounded-2xl flex items-center justify-center shadow-lg shadow-blue-500/20">
-                  <Zap className="text-white w-8 h-8" />
-                </div>
-              </div>
-              <div className="space-y-2">
-                <h1 className="text-4xl font-bold text-white tracking-tight">Vision2Figma</h1>
-                <p className="text-zinc-400">Transform screenshots into structured Figma layouts using Google AI.</p>
-              </div>
 
               {/* Email / Senha */}
               <div className="space-y-4 text-left">
@@ -3883,95 +3960,124 @@ ICON POLICY:
                       </button>
                     </div>
                     <div className="rounded-2xl border border-white/5 overflow-hidden">
-                      <table className="w-full text-left border-collapse">
-                        <thead>
-                          <tr className="bg-black/40 border-b border-white/5">
-                            <th className="px-6 py-4 text-xs font-bold text-zinc-500 uppercase tracking-widest">Usuário</th>
-                            <th className="px-6 py-4 text-xs font-bold text-zinc-500 uppercase tracking-widest">Status</th>
-                            <th className="px-6 py-4 text-xs font-bold text-zinc-500 uppercase tracking-widest">Uso</th>
-                            <th className="px-6 py-4 text-xs font-bold text-zinc-500 uppercase tracking-widest">Saldo</th>
-                            <th className="px-6 py-4 text-xs font-bold text-zinc-500 uppercase tracking-widest">Uso (tokens)</th>
-                            <th className="px-6 py-4 text-xs font-bold text-zinc-500 uppercase tracking-widest">Designs</th>
-                            <th className="px-6 py-4 text-xs font-bold text-zinc-500 uppercase tracking-widest">Custo Real</th>
-                            <th className="px-6 py-4 text-xs font-bold text-zinc-500 uppercase tracking-widest">Cobrado</th>
-                            <th className="px-6 py-4 text-xs font-bold text-zinc-500 uppercase tracking-widest">Custo MP</th>
-                            <th className="px-6 py-4 text-xs font-bold text-zinc-500 uppercase tracking-widest">Lucro</th>
-                            <th className="px-6 py-4 text-xs font-bold text-zinc-500 uppercase tracking-widest">Ações</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-white/5">
-                          {adminUsers.map((u) => {
-                            const bal = Number(u.balance ?? u.credit_balance ?? 0);
-                            const tokensUsed = Math.floor(Number(u.tokens_used ?? 0));
-                            const tokensBal = Math.floor(Number(u.tokens_balance ?? 0));
-                            const tokensTotal = tokensBal + tokensUsed;
-                            const statusColor = tokensBal <= 0 ? 'bg-red-500' : tokensBal < 500 ? 'bg-amber-500' : 'bg-emerald-500';
-                            const usagePct = (u.monthly_limit || 10) > 0 ? Math.min(100, ((u.designs_generated ?? u.design_count ?? 0) / (u.monthly_limit || 10)) * 100) : 0;
-                            return (
-                              <tr key={u.id || u.email} className="hover:bg-white/5 transition-colors">
-                                <td className="px-6 py-4">
-                                  <div className="flex flex-col">
-                                    <span className="text-sm font-bold text-zinc-200">{u.name || u.email}</span>
-                                    <span className="text-[10px] text-zinc-500">{u.email}</span>
-                                  </div>
-                                </td>
-                                <td className="px-6 py-4">
-                                    <span className={`inline-flex w-3 h-3 rounded-full ${statusColor} shrink-0`} title={`Tokens: ${tokensBal}`} />
-                                </td>
-                                <td className="px-6 py-4">
-                                  <div className="flex items-center gap-2 min-w-[120px]">
-                                    <div className="flex-1 h-2 bg-zinc-800 rounded-full overflow-hidden">
-                                      <div 
-                                        className={`h-full rounded-full transition-all ${usagePct >= 100 ? 'bg-red-500' : usagePct >= 80 ? 'bg-amber-500' : 'bg-blue-500'}`}
-                                        style={{ width: `${Math.min(100, usagePct)}%` }}
-                                      />
+                      <div className="overflow-x-auto overflow-y-auto max-h-[60vh] custom-scrollbar">
+                        <table className="w-full text-left border-collapse min-w-[1400px]">
+                          <thead className="sticky top-0 z-10 bg-zinc-900/95 backdrop-blur-sm border-b border-white/5">
+                            <tr>
+                              <th className="px-4 py-3 text-[10px] font-bold text-zinc-500 uppercase tracking-widest whitespace-nowrap">ID</th>
+                              <th className="px-4 py-3 text-[10px] font-bold text-zinc-500 uppercase tracking-widest whitespace-nowrap">Avatar</th>
+                              <th className="px-4 py-3 text-[10px] font-bold text-zinc-500 uppercase tracking-widest whitespace-nowrap">Usuário</th>
+                              <th className="px-4 py-3 text-[10px] font-bold text-zinc-500 uppercase tracking-widest whitespace-nowrap">Role</th>
+                              <th className="px-4 py-3 text-[10px] font-bold text-zinc-500 uppercase tracking-widest whitespace-nowrap">Criado em</th>
+                              <th className="px-4 py-3 text-[10px] font-bold text-zinc-500 uppercase tracking-widest whitespace-nowrap">Último login</th>
+                              <th className="px-4 py-3 text-[10px] font-bold text-zinc-500 uppercase tracking-widest whitespace-nowrap">Status</th>
+                              <th className="px-4 py-3 text-[10px] font-bold text-zinc-500 uppercase tracking-widest whitespace-nowrap">Uso</th>
+                              <th className="px-4 py-3 text-[10px] font-bold text-zinc-500 uppercase tracking-widest whitespace-nowrap">Saldo</th>
+                              <th className="px-4 py-3 text-[10px] font-bold text-zinc-500 uppercase tracking-widest whitespace-nowrap">Tokens</th>
+                              <th className="px-4 py-3 text-[10px] font-bold text-zinc-500 uppercase tracking-widest whitespace-nowrap">Designs</th>
+                              <th className="px-4 py-3 text-[10px] font-bold text-zinc-500 uppercase tracking-widest whitespace-nowrap">Custo Real</th>
+                              <th className="px-4 py-3 text-[10px] font-bold text-zinc-500 uppercase tracking-widest whitespace-nowrap">Cobrado</th>
+                              <th className="px-4 py-3 text-[10px] font-bold text-zinc-500 uppercase tracking-widest whitespace-nowrap">Transações</th>
+                              <th className="px-4 py-3 text-[10px] font-bold text-zinc-500 uppercase tracking-widest whitespace-nowrap">Custo MP</th>
+                              <th className="px-4 py-3 text-[10px] font-bold text-zinc-500 uppercase tracking-widest whitespace-nowrap">Lucro</th>
+                              <th className="px-4 py-3 text-[10px] font-bold text-zinc-500 uppercase tracking-widest whitespace-nowrap">Ações</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-white/5">
+                            {adminUsers.map((u) => {
+                              const bal = Number(u.balance ?? u.credit_balance ?? 0);
+                              const tokensUsed = Math.floor(Number(u.tokens_used ?? 0));
+                              const tokensBal = Math.floor(Number(u.tokens_balance ?? 0));
+                              const tokensTotal = tokensBal + tokensUsed;
+                              const statusColor = tokensBal <= 0 ? 'bg-red-500' : tokensBal < 500 ? 'bg-amber-500' : 'bg-emerald-500';
+                              const usagePct = (u.monthly_limit || 10) > 0 ? Math.min(100, ((u.designs_generated ?? u.design_count ?? 0) / (u.monthly_limit || 10)) * 100) : 0;
+                              const fmtDate = (d: string | null | undefined) => d ? new Date(d).toLocaleDateString('pt-BR', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—';
+                              return (
+                                <tr key={u.id || u.email} className="hover:bg-white/5 transition-colors">
+                                  <td className="px-4 py-3">
+                                    <span className="text-[10px] font-mono text-zinc-500 truncate max-w-[80px] block" title={u.id}>{u.id ? String(u.id).slice(0, 8) + '…' : '—'}</span>
+                                  </td>
+                                  <td className="px-4 py-3">
+                                    {u.picture ? (
+                                      <img src={u.picture} alt="" className="w-8 h-8 rounded-full object-cover border border-white/10" />
+                                    ) : (
+                                      <div className="w-8 h-8 rounded-full bg-zinc-700 flex items-center justify-center text-xs font-bold text-zinc-400">
+                                        {(u.name || u.email || '?')[0].toUpperCase()}
+                                      </div>
+                                    )}
+                                  </td>
+                                  <td className="px-4 py-3">
+                                    <div className="flex flex-col min-w-[140px]">
+                                      <span className="text-sm font-bold text-zinc-200">{u.name || '—'}</span>
+                                      <span className="text-[10px] text-zinc-500 truncate">{u.email}</span>
                                     </div>
-                                    <span className="text-xs font-mono text-zinc-400 whitespace-nowrap">
-                                      {u.designs_generated ?? u.design_count ?? 0}/{u.monthly_limit ?? 10}
+                                  </td>
+                                  <td className="px-4 py-3">
+                                    <span className={`text-[10px] font-bold px-2 py-0.5 rounded ${u.role === 'ADMIN' ? 'bg-purple-500/20 text-purple-400' : 'bg-zinc-700/50 text-zinc-400'}`}>{u.role || 'USER'}</span>
+                                  </td>
+                                  <td className="px-4 py-3 text-xs text-zinc-400 whitespace-nowrap">{fmtDate(u.created_at)}</td>
+                                  <td className="px-4 py-3 text-xs text-zinc-400 whitespace-nowrap">{fmtDate(u.last_login_at)}</td>
+                                  <td className="px-4 py-3">
+                                    <span className={`inline-flex w-2.5 h-2.5 rounded-full ${statusColor} shrink-0`} title={`Tokens: ${tokensBal}`} />
+                                  </td>
+                                  <td className="px-4 py-3">
+                                    <div className="flex items-center gap-2 min-w-[100px]">
+                                      <div className="flex-1 h-1.5 bg-zinc-800 rounded-full overflow-hidden">
+                                        <div
+                                          className={`h-full rounded-full transition-all ${usagePct >= 100 ? 'bg-red-500' : usagePct >= 80 ? 'bg-amber-500' : 'bg-blue-500'}`}
+                                          style={{ width: `${Math.min(100, usagePct)}%` }}
+                                        />
+                                      </div>
+                                      <span className="text-[10px] font-mono text-zinc-400 whitespace-nowrap">
+                                        {u.designs_generated ?? u.design_count ?? 0}/{u.monthly_limit ?? 10}
+                                      </span>
+                                    </div>
+                                  </td>
+                                  <td className="px-4 py-3">
+                                    <span className="text-xs font-mono text-emerald-400">
+                                      {new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(bal)}
                                     </span>
-                                  </div>
-                                </td>
-                                <td className="px-6 py-4">
-                                  <span className="text-sm font-mono text-emerald-400">
-                                    {new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(bal)}
-                                  </span>
-                                </td>
-                                <td className="px-6 py-4">
-                                  <span className="text-sm font-mono text-blue-400">
-                                    {tokensUsed} de {tokensTotal}
-                                  </span>
-                                </td>
-                                <td className="px-6 py-4">
-                                  <span className="text-sm font-mono text-zinc-300">{u.design_count ?? u.designs_generated ?? 0}</span>
-                                </td>
-                                <td className="px-6 py-4">
-                                  <span className="text-sm font-mono text-red-400/70">
-                                    {new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(u.total_real_cost || 0)}
-                                  </span>
-                                </td>
-                                <td className="px-6 py-4">
-                                  <span className="text-sm font-mono text-emerald-400">
-                                    {new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(u.total_charged || 0)}
-                                  </span>
-                                </td>
-                                <td className="px-6 py-4">
-                                  <span className="text-sm font-mono text-amber-400/80" title="R$ 0,50 por transação">
-                                    {new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(u.mp_fee ?? 0)}
-                                  </span>
-                                </td>
-                                <td className="px-6 py-4">
-                                  <span className="text-sm font-bold font-mono text-purple-400">
-                                    {new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(u.profit ?? (u.total_charged || 0) - (u.total_real_cost || 0) - (u.mp_fee || 0))}
-                                  </span>
-                                </td>
-                                <td className="px-6 py-4">
-                                  <AddTokensButton email={u.email} onSuccess={fetchAdminUsers} apiFetch={apiFetch} />
-                                </td>
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
+                                  </td>
+                                  <td className="px-4 py-3">
+                                    <span className="text-xs font-mono text-blue-400">
+                                      {tokensUsed} / {tokensTotal}
+                                    </span>
+                                  </td>
+                                  <td className="px-4 py-3">
+                                    <span className="text-xs font-mono text-zinc-300">{u.design_count ?? u.designs_generated ?? 0}</span>
+                                  </td>
+                                  <td className="px-4 py-3">
+                                    <span className="text-xs font-mono text-red-400/70">
+                                      {new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(u.total_real_cost || 0)}
+                                    </span>
+                                  </td>
+                                  <td className="px-4 py-3">
+                                    <span className="text-xs font-mono text-emerald-400">
+                                      {new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(u.total_charged || 0)}
+                                    </span>
+                                  </td>
+                                  <td className="px-4 py-3">
+                                    <span className="text-xs font-mono text-zinc-400">{u.tx_count ?? 0}</span>
+                                  </td>
+                                  <td className="px-4 py-3">
+                                    <span className="text-xs font-mono text-amber-400/80" title="R$ 0,50 por transação">
+                                      {new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(u.mp_fee ?? 0)}
+                                    </span>
+                                  </td>
+                                  <td className="px-4 py-3">
+                                    <span className="text-xs font-bold font-mono text-purple-400">
+                                      {new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(u.profit ?? (u.total_charged || 0) - (u.total_real_cost || 0) - (u.mp_fee || 0))}
+                                    </span>
+                                  </td>
+                                  <td className="px-4 py-3">
+                                    <AddTokensButton email={u.email} onSuccess={fetchAdminUsers} apiFetch={apiFetch} />
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
                     </div>
                   </div>
                 </div>

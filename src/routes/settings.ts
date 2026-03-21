@@ -15,20 +15,19 @@ router.get("/", async (req, res) => {
       .prepare("SELECT * FROM user_settings WHERE user_email = ?")
       .get(email || "default") as any;
 
-    let globalGeminiVal = (
-      db.prepare("SELECT value FROM app_config WHERE key = ?").get("global_gemini_api_key") as any
-    )?.value;
-
-    if (!globalGeminiVal?.trim()) {
-      const supabase = getSupabaseAdmin();
-      if (supabase) {
-        const { data: row } = await supabase
-          .from("app_secrets")
-          .select("value")
-          .eq("key", "GEMINI_API_KEY")
-          .maybeSingle();
-        globalGeminiVal = row?.value;
-      }
+    // app_secrets (Supabase) é a fonte primária — chave do admin, usada por todos
+    let globalGeminiVal: string | null = null;
+    const supabase = getSupabaseAdmin();
+    if (supabase) {
+      const { data: row } = await supabase
+        .from("app_secrets")
+        .select("value")
+        .eq("key", "GEMINI_API_KEY")
+        .maybeSingle();
+      globalGeminiVal = row?.value?.trim() || null;
+    }
+    if (!globalGeminiVal) {
+      globalGeminiVal = (db.prepare("SELECT value FROM app_config WHERE key = ?").get("global_gemini_api_key") as any)?.value?.trim() || null;
     }
 
     const globalPollinations = db

@@ -9,8 +9,12 @@ import { googleSubToUuid } from "../lib/authUtils";
 const router = Router();
 
 const APP_URL = (process.env.APP_URL || "http://localhost:3000").trim().replace(/\/$/, "");
-const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID;
-const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET;
+
+function getGoogleOAuthCreds() {
+  const id = (process.env.GOOGLE_CLIENT_ID ?? "").trim();
+  const secret = (process.env.GOOGLE_CLIENT_SECRET ?? "").trim();
+  return { clientId: id, clientSecret: secret };
+}
 
 // POST /api/auth/supabase-session
 router.post("/supabase-session", async (req, res) => {
@@ -42,10 +46,29 @@ router.post("/supabase-session", async (req, res) => {
   }
 });
 
+// GET /api/auth/oauth-status — debug: verifica se GOOGLE_* estão carregados
+router.get("/oauth-status", (_req, res) => {
+  const { clientId, clientSecret } = getGoogleOAuthCreds();
+  res.json({
+    configured: !!(clientId && clientSecret),
+    hasClientId: !!clientId,
+    hasClientSecret: !!clientSecret,
+  });
+});
+
 // GET /api/auth/google/url
 router.get("/google/url", (req, res) => {
+  const { clientId, clientSecret } = getGoogleOAuthCreds();
+  if (!clientId || !clientSecret) {
+    console.error("[Auth] GOOGLE_CLIENT_ID ou GOOGLE_CLIENT_SECRET vazios.");
+    return res.status(500).json({
+      error: "Login com Google não configurado",
+      detail: "GOOGLE_CLIENT_ID e GOOGLE_CLIENT_SECRET devem estar no .env (local) ou nas variáveis de ambiente do painel (Render, Railway, Vercel). O .env local NÃO é enviado no deploy — configure no dashboard da plataforma.",
+    });
+  }
+
   const redirectUri = `${APP_URL}/api/auth/google/callback`;
-  const client = new OAuth2Client(GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, redirectUri);
+  const client = new OAuth2Client(clientId, clientSecret, redirectUri);
   const state = Buffer.from(JSON.stringify({ redirectUri })).toString("base64");
 
   const url = client.generateAuthUrl({
@@ -78,11 +101,15 @@ router.get("/google/callback", async (req, res) => {
   }
 
   try {
-    const client = new OAuth2Client(GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, redirectUri);
+    const { clientId, clientSecret } = getGoogleOAuthCreds();
+    if (!clientId || !clientSecret) {
+      return res.status(500).send("Google OAuth não configurado. Verifique GOOGLE_CLIENT_ID e GOOGLE_CLIENT_SECRET no .env");
+    }
+    const client = new OAuth2Client(clientId, clientSecret, redirectUri);
     const { tokens } = await client.getToken(code as string);
     client.setCredentials(tokens);
 
-    const ticket = await client.verifyIdToken({ idToken: tokens.id_token!, audience: GOOGLE_CLIENT_ID });
+    const ticket = await client.verifyIdToken({ idToken: tokens.id_token!, audience: clientId });
     const payload = ticket.getPayload();
     if (!payload) return res.status(400).send("Invalid payload from Google");
 

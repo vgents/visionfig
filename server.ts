@@ -5,6 +5,7 @@ import session from "express-session";
 import cookieParser from "cookie-parser";
 import { createServer as createViteServer } from "vite";
 import path from "path";
+import { fileURLToPath } from "url";
 import dotenv from "dotenv";
 import * as crypto from "crypto";
 import sessionFileStore from "session-file-store";
@@ -12,7 +13,8 @@ import cors from "cors";
 import fs from "fs";
 import os from "os";
 
-dotenv.config();
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+dotenv.config({ path: path.resolve(__dirname, ".env") });
 
 import { initDb, getDb } from "./src/db/sqlite";
 import { runMigrations } from "./src/db/migrations";
@@ -88,6 +90,15 @@ function seedAiEngines(): void {
 async function startServer() {
   // 1. Secrets
   await loadSecretsFromSupabase();
+  console.log("[Server] Secrets carregados.");
+  console.log("[Server] GOOGLE_CLIENT_ID:", process.env.GOOGLE_CLIENT_ID ? `${process.env.GOOGLE_CLIENT_ID.slice(0, 20)}...` : "(não definido)");
+  console.log("[Server] GOOGLE_CLIENT_SECRET:", process.env.GOOGLE_CLIENT_SECRET ? "***configurado***" : "(não definido)");
+
+  const hasGoogleOAuth = !!(process.env.GOOGLE_CLIENT_ID?.trim() && process.env.GOOGLE_CLIENT_SECRET?.trim());
+  if (!hasGoogleOAuth) {
+    console.warn("[Server] GOOGLE_CLIENT_ID ou GOOGLE_CLIENT_SECRET não configurados. Login com Google retornará 500.");
+    console.warn("[Server] Adicione no .env: GOOGLE_CLIENT_ID=xxx.apps.googleusercontent.com e GOOGLE_CLIENT_SECRET=xxx");
+  }
 
   // 2. Database
   initDb();

@@ -31,9 +31,15 @@ export async function loadSecretsFromSupabase(): Promise<void> {
     }
 
     let loaded = 0;
+    /** Chaves que o admin configura no Dashboard — app_secrets tem prioridade sobre .env */
+    const ADMIN_OVERRIDE_KEYS = ["GEMINI_API_KEY", "POLLINATIONS_API_KEY"];
     for (const row of data) {
       if (EXCLUDED.includes(row.key)) continue;
-      if (row.key && row.value && !process.env[row.key]) {
+      if (!row.key || !row.value) continue;
+      const shouldSet = ADMIN_OVERRIDE_KEYS.includes(row.key)
+        ? true  // app_secrets sempre sobrescreve para chaves do admin
+        : !process.env[row.key];
+      if (shouldSet) {
         process.env[row.key] = row.value;
         loaded++;
         console.log(`[Secrets] ${row.key} carregado do Supabase.`);
